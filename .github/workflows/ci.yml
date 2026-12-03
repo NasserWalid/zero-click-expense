@@ -58,9 +58,6 @@ jobs:
     needs: [backend, frontend, docker]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
       - name: Start full-stack Docker Compose environment
         run: docker compose up -d --build
       - name: Wait for API and Frontend readiness
@@ -74,17 +71,16 @@ jobs:
           done
           docker compose logs
           exit 1
-      - name: Install Playwright E2E dependencies
-        working-directory: e2e
+      - name: Run Playwright E2E suite in official container
         run: |
-          npm install
-          npx playwright install --with-deps chromium
-      - name: Run Playwright E2E suite
-        working-directory: e2e
-        env:
-          E2E_BASE_URL: http://localhost:3000
-          E2E_API_URL: http://localhost:8000
-        run: npx playwright test
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/e2e:/e2e" \
+            -w /e2e \
+            -e CI=true \
+            -e E2E_BASE_URL=http://localhost:3000 \
+            -e E2E_API_URL=http://localhost:8000 \
+            mcr.microsoft.com/playwright:v1.52.0-noble \
+            sh -c "npm ci && npx playwright test"
       - name: Tear down Docker Compose stack
         if: always()
         run: docker compose down -v
