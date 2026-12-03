@@ -2,6 +2,7 @@ import type {
   AccountingRule,
   AccountingStandard,
   AccountingStandardsResponse,
+  AnalyticsSummary,
   AuditLogListResponse,
   BatchExtractResponse,
   ExpenseFilters,
@@ -594,6 +595,18 @@ export async function fetchAuditLogs(filters: AuditLogFilters = {}): Promise<Aud
   });
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to load audit logs"));
+  }
+  return res.json();
+}
+
+// --- Executive Analytics ---
+
+export async function fetchAnalyticsSummary(): Promise<AnalyticsSummary> {
+  const res = await authFetch(`${API_BASE}/api/v1/analytics/summary`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to load executive analytics"));
   }
   return res.json();
 }

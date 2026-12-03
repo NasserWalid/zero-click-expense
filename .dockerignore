@@ -11,3 +11,5 @@ __pycache__
 .env*
 data/
 audit_reports/
+e2e/
+docs/

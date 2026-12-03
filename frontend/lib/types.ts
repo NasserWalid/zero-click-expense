@@ -242,3 +242,80 @@ export interface ExpenseFilters {
   sort_by?: "created_at" | "invoice_date" | "amount_ttc" | "merchant";
   sort_dir?: "asc" | "desc";
 }
+
+export interface CurrencyTotals {
+  currency: string;
+  approved_ttc: number;
+  approved_vat: number;
+  approved_count: number;
+  pending_ttc: number;
+  pending_count: number;
+  blocked_ttc: number;
+  total_ht: number;
+  total_vat: number;
+  expense_count: number;
+}
+
+export interface StatusCounts {
+  pending: number;
+  approved: number;
+  rejected: number;
+  blocked_count: number;
+  duplicate_count: number;
+  tax_mismatch_count: number;
+}
+
+export interface AutomationMetrics {
+  total_reviewed: number;
+  straight_through_count: number;
+  straight_through_rate_pct: number;
+  avg_confidence_pct: number;
+}
+
+export interface CategorySpendItem {
+  category: string;
+  currency: string;
+  total_ttc: number;
+  count: number;
+  policy_cap: number | null;
+  cap_utilization_pct: number | null;
+}
+
+export interface SourceChannelItem {
+  channel: string;
+  count: number;
+  total_ttc: number;
+}
+
+export interface MonthlyTrendItem {
+  month: string;
+  currency: string;
+  total_ttc: number;
+  count: number;
+}
+
+export interface PriorityAnomalyItem {
+  id: number;
+  merchant: string;
+  amount_ttc: number;
+  currency: string;
+  category: string;
+  invoice_date: string | null;
+  confidence_score: number | null;
+  tax_mismatch_flag: boolean;
+  duplicate_of_id: number | null;
+  blocking_count: number;
+  warning_count: number;
+  reasons: string[];
+}
+
+export interface AnalyticsSummary {
+  scope: "global" | "personal";
+  totals_by_currency: CurrencyTotals[];
+  status_counts: StatusCounts;
+  automation_metrics: AutomationMetrics;
+  spend_by_category: CategorySpendItem[];
+  by_source_channel: SourceChannelItem[];
+  monthly_trend: MonthlyTrendItem[];
+  priority_anomalies: PriorityAnomalyItem[];
+}

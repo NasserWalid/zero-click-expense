@@ -14,6 +14,7 @@ from core.database import (
     get_db,
     seed_default_records,
 )
+from routers.analytics import router as analytics_router
 from routers.audit import router as audit_router
 from routers.auth import router as auth_router
 from routers.expenses import router as expenses_router
@@ -49,7 +50,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Zero-Click Expense — Accounting & Receipt Review API",
-    version="0.5.0",
+    version="1.0.0",
     lifespan=lifespan,
 )
 
@@ -70,6 +71,7 @@ app.include_router(integrations_router)
 app.include_router(ingest_router)
 app.include_router(exports_router)
 app.include_router(audit_router)
+app.include_router(analytics_router)
 
 
 @app.get("/health", response_model=HealthResponse)
