@@ -16,6 +16,7 @@ from core.database import (
 )
 from main import app
 from services.policy_engine import merchants_similar, normalize_merchant
+from tests.conftest import authenticate_as_admin
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"sprint2-receipt-a"
 SHA_A = "a" * 64
@@ -52,7 +53,9 @@ def client(tmp_path, monkeypatch):
             session.close()
 
     app.dependency_overrides[get_db] = override_get_db
-    yield TestClient(app)
+    test_client = TestClient(app)
+    authenticate_as_admin(test_client)
+    yield test_client
     app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=engine)
     engine.dispose()

@@ -4,10 +4,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from core.database import get_db
-from models.domain import SpendPolicy
+from models.domain import SpendPolicy, User
 from schemas.api_schemas import SpendPolicyCreate, SpendPolicyRead, SpendPolicyUpdate
+from services.audit import record_audit, serialize_policy
+from services.auth import require_roles
 
-router = APIRouter(prefix="/api/v1/policies", tags=["policies"])
+router = APIRouter(
+    prefix="/api/v1/policies",
+    tags=["policies"],
+    dependencies=[Depends(require_roles("accountant", "admin"))],
+)
 
 
 def _clean_category(value: Optional[str]) -> Optional[str]:
@@ -28,7 +34,11 @@ def list_policies(
 
 @router.post("", response_model=SpendPolicyRead, status_code=status.HTTP_201_CREATED)
 @router.post("/", response_model=SpendPolicyRead, status_code=status.HTTP_201_CREATED, include_in_schema=False)
-def create_policy(payload: SpendPolicyCreate, db: Session = Depends(get_db)):
+def create_policy(
+    payload: SpendPolicyCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("accountant", "admin")),
+):
     policy = SpendPolicy(
         name=payload.name.strip(),
         category=_clean_category(payload.category),
@@ -40,6 +50,15 @@ def create_policy(payload: SpendPolicyCreate, db: Session = Depends(get_db)):
         is_active=payload.is_active,
     )
     db.add(policy)
+    db.flush()
+    record_audit(
+        db,
+        action="policy.created",
+        entity_type="policy",
+        entity_id=policy.id,
+        actor=current_user,
+        after_state=serialize_policy(policy),
+    )
     db.commit()
     db.refresh(policy)
     return policy
@@ -54,11 +73,17 @@ def get_policy(policy_id: int, db: Session = Depends(get_db)):
 
 
 @router.patch("/{policy_id}", response_model=SpendPolicyRead)
-def update_policy(policy_id: int, payload: SpendPolicyUpdate, db: Session = Depends(get_db)):
+def update_policy(
+    policy_id: int,
+    payload: SpendPolicyUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("accountant", "admin")),
+):
     policy = db.get(SpendPolicy, policy_id)
     if policy is None:
         raise HTTPException(status_code=404, detail="Spend policy not found.")
 
+    before = serialize_policy(policy)
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and updates["name"] is not None:
         policy.name = updates["name"].strip()
@@ -73,16 +98,39 @@ def update_policy(policy_id: int, payload: SpendPolicyUpdate, db: Session = Depe
         if flag in updates and updates[flag] is not None:
             setattr(policy, flag, updates[flag])
 
+    db.flush()
+    record_audit(
+        db,
+        action="policy.updated",
+        entity_type="policy",
+        entity_id=policy.id,
+        actor=current_user,
+        before_state=before,
+        after_state=serialize_policy(policy),
+    )
     db.commit()
     db.refresh(policy)
     return policy
 
 
 @router.delete("/{policy_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_policy(policy_id: int, db: Session = Depends(get_db)):
+def delete_policy(
+    policy_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("accountant", "admin")),
+):
     policy = db.get(SpendPolicy, policy_id)
     if policy is None:
         raise HTTPException(status_code=404, detail="Spend policy not found.")
+    before = serialize_policy(policy)
     db.delete(policy)
+    record_audit(
+        db,
+        action="policy.deleted",
+        entity_type="policy",
+        entity_id=policy_id,
+        actor=current_user,
+        before_state=before,
+    )
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

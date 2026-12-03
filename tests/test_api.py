@@ -7,6 +7,7 @@ from sqlalchemy.pool import StaticPool
 from core.database import Base, configure_sqlite, get_db, seed_default_records
 from main import app, parse_cors_origins
 from models.domain import AccountingRule, Expense, User, Vehicle
+from tests.conftest import authenticate_as_admin
 
 
 @pytest.fixture()
@@ -26,6 +27,10 @@ def session_factory():
 
 @pytest.fixture()
 def client(session_factory):
+    db = session_factory()
+    seed_default_records(db, seed_demo_expenses=False)
+    db.close()
+
     def override_get_db():
         db = session_factory()
         try:
@@ -34,7 +39,9 @@ def client(session_factory):
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
-    yield TestClient(app)
+    test_client = TestClient(app)
+    authenticate_as_admin(test_client)
+    yield test_client
     app.dependency_overrides.clear()
 
 
@@ -65,6 +72,8 @@ def test_health_reports_db_demo_mode_and_accounting_standard(client, monkeypatch
         "ai_mode": "demo",
         "default_currency": "XOF",
         "default_accounting_standard": "SYSCOHADA",
+        "auth_enabled": True,
+        "auth_demo_shortcuts": True,
     }
 
 
@@ -83,6 +92,8 @@ def test_health_reports_live_mode_when_provider_configured(client, monkeypatch):
         "ai_mode": "live",
         "default_currency": "EUR",
         "default_accounting_standard": "PCG",
+        "auth_enabled": True,
+        "auth_demo_shortcuts": False,
     }
 
 

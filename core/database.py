@@ -5,6 +5,7 @@ from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data/expenses.db")
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 # Ensure parent directory exists for file-backed SQLite URLs
 if DATABASE_URL.startswith("sqlite:///") and not DATABASE_URL.startswith("sqlite:///:memory:"):
@@ -15,7 +16,8 @@ if DATABASE_URL.startswith("sqlite:///") and not DATABASE_URL.startswith("sqlite
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False},
+    connect_args={"check_same_thread": False} if IS_SQLITE else {},
+    pool_pre_ping=not IS_SQLITE,
 )
 
 Base = declarative_base()
@@ -30,10 +32,10 @@ def configure_sqlite(dbapi_connection, connection_record=None):
     cursor.close()
 
 
-event.listen(engine, "connect", configure_sqlite)
+if IS_SQLITE:
+    event.listen(engine, "connect", configure_sqlite)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
 
 SPRINT2_EXPENSE_COLUMNS: dict[str, str] = {
     "source_channel": "VARCHAR DEFAULT 'manual_upload'",
@@ -45,30 +47,51 @@ SPRINT2_EXPENSE_COLUMNS: dict[str, str] = {
     "raw_payload": "TEXT",
 }
 
+SPRINT3_USER_COLUMNS: dict[str, str] = {
+    "password_hash": "VARCHAR",
+    "role": "VARCHAR(32) DEFAULT 'employee'",
+    "is_active": "BOOLEAN DEFAULT 1",
+    "created_at": "DATETIME",
+}
+
 
 def ensure_schema_columns(bind_engine=None) -> list[str]:
-    """Idempotently add Sprint 2 columns to an existing SQLite `expenses` table.
-
-    `Base.metadata.create_all` creates missing tables but never alters existing ones,
-    so databases created by Sprint 1 need these `ALTER TABLE` statements.
-    Returns the list of columns that were added.
-    """
+    """Idempotently add Sprint 2 & Sprint 3 columns on existing SQLite databases."""
     target = bind_engine or engine
-    inspector = inspect(target)
-    if "expenses" not in inspector.get_table_names():
+    if target.dialect.name != "sqlite":
         return []
-    existing = {col["name"] for col in inspector.get_columns("expenses")}
+    inspector = inspect(target)
+    tables = set(inspector.get_table_names())
     added: list[str] = []
+
     with target.begin() as conn:
-        for column_name, ddl in SPRINT2_EXPENSE_COLUMNS.items():
-            if column_name not in existing:
-                conn.execute(text(f"ALTER TABLE expenses ADD COLUMN {column_name} {ddl}"))
-                added.append(column_name)
+        if "expenses" in tables:
+            existing_exp = {col["name"] for col in inspector.get_columns("expenses")}
+            for column_name, ddl in SPRINT2_EXPENSE_COLUMNS.items():
+                if column_name not in existing_exp:
+                    conn.execute(text(f"ALTER TABLE expenses ADD COLUMN {column_name} {ddl}"))
+                    added.append(column_name)
+
+        if "users" in tables:
+            existing_users = {col["name"] for col in inspector.get_columns("users")}
+            for column_name, ddl in SPRINT3_USER_COLUMNS.items():
+                if column_name not in existing_users:
+                    conn.execute(text(f"ALTER TABLE users ADD COLUMN {column_name} {ddl}"))
+                    added.append(f"users.{column_name}")
+            # Backfill timestamps on legacy rows
+            conn.execute(
+                text(
+                    "UPDATE users SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL"
+                )
+            )
+            conn.execute(text("UPDATE users SET is_active = 1 WHERE is_active IS NULL"))
+            conn.execute(text("UPDATE users SET role = 'admin' WHERE role IS NULL"))
+
     return added
 
 
 def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> None:
-    """Seed baseline user, vehicle, accounting rules, spend policies and optional demo expenses."""
+    """Seed RBAC demo users, baseline vehicle, accounting rules, spend policies and optional demo expenses."""
     from models.domain import (
         AccountingRule,
         Expense,
@@ -77,13 +100,50 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
         User,
         Vehicle,
     )
+    from services.auth import hash_password
     from services.policy_engine import apply_policy_evaluation
 
-    user = db.query(User).first()
-    if user is None:
-        user = User(email="controller@zero-click.local", full_name="Lead Accounting Reviewer")
-        db.add(user)
-        db.flush()
+    demo_accounts = [
+        (
+            "admin@zeroclick.local",
+            "Nasser Admin",
+            "admin",
+            os.getenv("DEMO_ADMIN_PASSWORD", "Admin123!"),
+        ),
+        (
+            "accountant@zeroclick.local",
+            "Amina Controller",
+            "accountant",
+            os.getenv("DEMO_ACCOUNTANT_PASSWORD", "Accountant123!"),
+        ),
+        (
+            "employee@zeroclick.local",
+            "Moussa Field Driver",
+            "employee",
+            os.getenv("DEMO_EMPLOYEE_PASSWORD", "Employee123!"),
+        ),
+    ]
+
+    seeded_users: dict[str, User] = {}
+    for email, full_name, role, password in demo_accounts:
+        existing = db.query(User).filter(User.email == email).first()
+        if existing is None:
+            existing = User(
+                email=email,
+                full_name=full_name,
+                password_hash=hash_password(password),
+                role=role,
+                is_active=True,
+            )
+            db.add(existing)
+            db.flush()
+        elif not existing.password_hash:
+            existing.password_hash = hash_password(password)
+            existing.role = role
+            existing.is_active = True
+        seeded_users[role] = existing
+
+    employee_user = seeded_users["employee"]
 
     vehicle = db.query(Vehicle).first()
     if vehicle is None:
@@ -209,7 +269,7 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
         now = datetime.now(timezone.utc)
         demo_expenses = [
             Expense(
-                user_id=user.id,
+                user_id=employee_user.id,
                 vehicle_id=vehicle.id,
                 merchant="TotalEnergies Dakar — Almadies",
                 invoice_number="INV-TE-2026-0418",
@@ -240,6 +300,7 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
                 tax_mismatch_flag=False,
                 status="pending",
                 extraction_mode="demo",
+                source_channel="seed",
                 created_at=now - timedelta(hours=2),
                 line_items=[
                     ExpenseLineItem(
@@ -253,7 +314,7 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
                 ],
             ),
             Expense(
-                user_id=user.id,
+                user_id=employee_user.id,
                 vehicle_id=vehicle.id,
                 merchant="Sonatel Orange Business",
                 invoice_number="SNT-2026-88210",
@@ -284,6 +345,7 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
                 tax_mismatch_flag=True,
                 status="pending",
                 extraction_mode="demo",
+                source_channel="seed",
                 created_at=now - timedelta(hours=8),
                 line_items=[
                     ExpenseLineItem(
@@ -305,7 +367,7 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
                 ],
             ),
             Expense(
-                user_id=user.id,
+                user_id=employee_user.id,
                 vehicle_id=vehicle.id,
                 merchant="Radisson Blu Hotel",
                 invoice_number="RB-PAR-90412",
@@ -336,6 +398,7 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
                 tax_mismatch_flag=False,
                 status="approved",
                 extraction_mode="demo",
+                source_channel="seed",
                 created_at=now - timedelta(days=2),
                 line_items=[
                     ExpenseLineItem(
@@ -357,8 +420,6 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
                 ],
             ),
         ]
-        for demo in demo_expenses:
-            demo.source_channel = "seed"
         db.add_all(demo_expenses)
         db.flush()
         for demo in demo_expenses:

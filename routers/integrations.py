@@ -9,8 +9,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from core.database import get_db
-from models.domain import IngestionApiKey
+from models.domain import IngestionApiKey, User
 from schemas.api_schemas import IngestionKeyCreate, IngestionKeyCreated, IngestionKeyRead
+from services.auth import require_roles
 
 router = APIRouter(prefix="/api/v1/integrations", tags=["integrations"])
 
@@ -57,12 +58,17 @@ def require_ingestion_key(
     return record.name
 
 
-@router.get("/keys", response_model=List[IngestionKeyRead])
+@router.get("/keys", response_model=List[IngestionKeyRead], dependencies=[Depends(require_roles("admin"))])
 def list_keys(db: Session = Depends(get_db)):
     return db.query(IngestionApiKey).order_by(IngestionApiKey.id.desc()).all()
 
 
-@router.post("/keys", response_model=IngestionKeyCreated, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/keys",
+    response_model=IngestionKeyCreated,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_roles("admin"))],
+)
 def create_key(payload: IngestionKeyCreate, db: Session = Depends(get_db)):
     raw_key = f"{KEY_PREFIX}{secrets.token_urlsafe(32)}"
     record = IngestionApiKey(
@@ -85,7 +91,11 @@ def create_key(payload: IngestionKeyCreate, db: Session = Depends(get_db)):
     )
 
 
-@router.delete("/keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/keys/{key_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_roles("admin"))],
+)
 def delete_key(key_id: int, db: Session = Depends(get_db)):
     record = db.get(IngestionApiKey, key_id)
     if record is None:

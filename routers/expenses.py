@@ -34,6 +34,8 @@ from services.ingestion import (
     persist_extraction,
     validate_receipt_bytes,
 )
+from services.audit import record_audit, serialize_expense
+from services.auth import get_current_user
 from services.policy_engine import PolicyEvaluation, apply_policy_evaluation, blocking_detail
 from services.storage import get_receipt_storage
 from sqlalchemy.exc import SQLAlchemyError
@@ -67,6 +69,7 @@ async def extract_expense(
     receipt: UploadFile = File(...),
     accounting_standard: Optional[AccountingStandard] = Query(default=None),
     db: Session = Depends(get_db),
+    _current_user: User = Depends(get_current_user),
 ):
     content_type = (receipt.content_type or "").split(";")[0].strip().lower()
     if content_type not in ALLOWED_MIME_TYPES:
@@ -113,6 +116,7 @@ async def batch_extract(
     receipts: List[UploadFile] = File(...),
     accounting_standard: Optional[AccountingStandard] = Query(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Extract, store, persist and policy-check up to 20 receipts. Files are isolated from each other."""
     if not receipts:
@@ -147,7 +151,12 @@ async def batch_extract(
                 db=db,
             )
             expense = persist_extraction(
-                db, extraction, file_name=filename, source_channel="batch_upload"
+                db,
+                extraction,
+                file_name=filename,
+                source_channel="batch_upload",
+                user_id=current_user.id if current_user.id else None,
+                actor=current_user,
             )
         except (httpx.HTTPError, ValueError, SQLAlchemyError) as exc:
             db.rollback()
@@ -185,11 +194,30 @@ async def batch_extract(
     response_model=ExpenseRead,
     status_code=status.HTTP_201_CREATED,
 )
-def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)):
+def create_expense(
+    payload: ExpenseCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role == "employee" and payload.status != ExpenseStatus.pending:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Employees can only submit expenses in 'pending' status.",
+        )
+    if payload.override_policy_blocks and current_user.role not in {"accountant", "admin"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only accountants or admins can override policy blocks.",
+        )
+
     user_id = payload.user_id
-    if user_id is not None:
+    if current_user.role == "employee" and current_user.id:
+        user_id = current_user.id
+    elif user_id is not None:
         if db.get(User, user_id) is None:
             raise HTTPException(status_code=404, detail="User not found.")
+    elif current_user.id:
+        user_id = current_user.id
     else:
         default_user = db.query(User).order_by(User.id).first()
         user_id = default_user.id if default_user is not None else None
@@ -295,6 +323,15 @@ def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)):
         override=payload.override_policy_blocks,
         reason=payload.override_reason,
     )
+    record_audit(
+        db,
+        action="expense.created",
+        entity_type="expense",
+        entity_id=expense.id,
+        actor=current_user,
+        after_state=serialize_expense(expense),
+        metadata={"source_channel": expense.source_channel},
+    )
     db.commit()
     db.refresh(expense)
     return expense
@@ -311,8 +348,11 @@ def list_expenses(
     sort_by: Literal["created_at", "invoice_date", "amount_ttc", "merchant"] = Query("created_at"),
     sort_dir: Literal["asc", "desc"] = Query("desc"),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     query = db.query(Expense).options(selectinload(Expense.line_items))
+    if current_user.role == "employee" and current_user.id:
+        query = query.filter(Expense.user_id == current_user.id)
 
     if status_filter is not None:
         query = query.filter(Expense.status == status_filter.value)
@@ -348,7 +388,11 @@ def list_expenses(
 
 
 @router.get("/{expense_id}", response_model=ExpenseRead)
-def get_expense(expense_id: int, db: Session = Depends(get_db)):
+def get_expense(
+    expense_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     expense = (
         db.query(Expense)
         .options(selectinload(Expense.line_items))
@@ -357,6 +401,8 @@ def get_expense(expense_id: int, db: Session = Depends(get_db)):
     )
     if expense is None:
         raise HTTPException(status_code=404, detail="Expense not found.")
+    if current_user.role == "employee" and current_user.id and expense.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Employees can only view their own expenses.")
     return expense
 
 
@@ -365,6 +411,7 @@ def update_expense(
     expense_id: int,
     payload: ExpenseUpdate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     expense = (
         db.query(Expense)
@@ -376,6 +423,24 @@ def update_expense(
         raise HTTPException(status_code=404, detail="Expense not found.")
 
     updates = payload.model_dump(exclude_unset=True)
+    if current_user.role == "employee":
+        if current_user.id and expense.user_id != current_user.id:
+            raise HTTPException(status_code=403, detail="Employees can only edit their own drafts.")
+        if expense.status != "pending":
+            raise HTTPException(status_code=403, detail="Employees cannot edit finalized expenses.")
+        if "status" in updates and updates["status"] not in (None, ExpenseStatus.pending):
+            raise HTTPException(
+                status_code=403,
+                detail="Employees cannot approve or reject expenses.",
+            )
+    if payload.override_policy_blocks and current_user.role not in {"accountant", "admin"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Only accountants or admins can override blocking policy flags.",
+        )
+
+    before_state = serialize_expense(expense)
+    previous_status = expense.status
 
     if "merchant" in updates and updates["merchant"] is not None:
         expense.merchant = updates["merchant"].strip()
@@ -499,16 +564,66 @@ def update_expense(
         reason=payload.override_reason,
     )
 
+    if expense.status == "approved" and previous_status != "approved":
+        audit_action = (
+            "expense.approved_override"
+            if payload.override_policy_blocks and evaluation.blocking_flags
+            else "expense.approved"
+        )
+    elif expense.status == "rejected" and previous_status != "rejected":
+        audit_action = "expense.rejected"
+    else:
+        audit_action = "expense.updated"
+
+    record_audit(
+        db,
+        action=audit_action,
+        entity_type="expense",
+        entity_id=expense.id,
+        actor=current_user,
+        before_state=before_state,
+        after_state=serialize_expense(expense),
+        metadata=(
+            {"override_reason": expense.override_reason}
+            if audit_action == "expense.approved_override"
+            else None
+        ),
+    )
+
     db.commit()
     db.refresh(expense)
     return expense
 
 
 @router.delete("/{expense_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_expense(expense_id: int, db: Session = Depends(get_db)):
-    expense = db.get(Expense, expense_id)
+def delete_expense(
+    expense_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    expense = (
+        db.query(Expense)
+        .options(selectinload(Expense.line_items))
+        .filter(Expense.id == expense_id)
+        .first()
+    )
     if expense is None:
         raise HTTPException(status_code=404, detail="Expense not found.")
+    if current_user.role == "employee":
+        if (current_user.id and expense.user_id != current_user.id) or expense.status != "pending":
+            raise HTTPException(
+                status_code=403,
+                detail="Employees can only delete their own pending drafts.",
+            )
+    before_state = serialize_expense(expense)
     db.delete(expense)
+    record_audit(
+        db,
+        action="expense.deleted",
+        entity_type="expense",
+        entity_id=expense_id,
+        actor=current_user,
+        before_state=before_state,
+    )
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

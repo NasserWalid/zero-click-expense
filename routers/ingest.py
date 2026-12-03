@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from core.database import get_db
+from models.domain import User
 from routers.integrations import require_ingestion_key
 from schemas.api_schemas import (
     ExpenseRead,
@@ -16,6 +17,7 @@ from schemas.api_schemas import (
     IngestWebhookRequest,
 )
 from services.ai_extractor import ReceiptAIParser
+from services.auth import get_current_user
 from services.ingestion import (
     ReceiptValidationError,
     persist_expense,
@@ -38,6 +40,10 @@ async def ingest_message(
     standard: Optional[str],
     source_channel: str,
     raw_payload: str,
+    user_id: Optional[int] = None,
+    actor: Optional[User] = None,
+    actor_email: Optional[str] = None,
+    actor_role: Optional[str] = None,
 ) -> IngestResult:
     """Parse a free-text payment message (deterministic first, AI fallback in live mode)."""
     parsed = parse_message_deterministic(text)
@@ -75,6 +81,10 @@ async def ingest_message(
         confidence_score=parsed.confidence_score,
         field_confidences=parsed.field_confidences,
         raw_payload=raw_payload,
+        user_id=user_id,
+        actor=actor,
+        actor_email=actor_email,
+        actor_role=actor_role,
     )
     return IngestResult(
         expense=ExpenseRead.model_validate(expense),
@@ -84,13 +94,19 @@ async def ingest_message(
 
 
 @router.post("/text", response_model=IngestResult, status_code=status.HTTP_201_CREATED)
-async def ingest_text(payload: IngestTextRequest, db: Session = Depends(get_db)):
+async def ingest_text(
+    payload: IngestTextRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     return await ingest_message(
         db,
         payload.text,
         standard=payload.accounting_standard.value if payload.accounting_standard else None,
         source_channel="sms_text",
         raw_payload=payload.text,
+        user_id=current_user.id if current_user.id else None,
+        actor=current_user,
     )
 
 
@@ -98,7 +114,7 @@ async def ingest_text(payload: IngestTextRequest, db: Session = Depends(get_db))
 async def ingest_webhook(
     payload: IngestWebhookRequest,
     db: Session = Depends(get_db),
-    _api_key_owner: str = Depends(require_ingestion_key),
+    api_key_owner: str = Depends(require_ingestion_key),
 ):
     standard = payload.accounting_standard.value if payload.accounting_standard else None
     summary = {
@@ -144,6 +160,8 @@ async def ingest_webhook(
             file_name=attachment.filename,
             source_channel="webhook",
             raw_payload=json.dumps(summary),
+            actor_email=f"webhook:{api_key_owner}",
+            actor_role="webhook",
         )
         return IngestResult(
             expense=ExpenseRead.model_validate(expense),
@@ -165,4 +183,6 @@ async def ingest_webhook(
         standard=standard,
         source_channel="webhook",
         raw_payload=json.dumps({**summary, "text": body_text}),
+        actor_email=f"webhook:{api_key_owner}",
+        actor_role="webhook",
     )

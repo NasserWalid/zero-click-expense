@@ -9,6 +9,7 @@ from sqlalchemy.pool import StaticPool
 from core.database import Base, configure_sqlite, get_db, seed_default_records
 from main import app
 from services.accounting import resolve_imputation
+from tests.conftest import authenticate_as_admin
 
 
 @pytest.fixture()
@@ -42,7 +43,9 @@ def client(session_factory, tmp_path, monkeypatch):
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
-    yield TestClient(app)
+    test_client = TestClient(app)
+    authenticate_as_admin(test_client)
+    yield test_client
     app.dependency_overrides.clear()
 
 

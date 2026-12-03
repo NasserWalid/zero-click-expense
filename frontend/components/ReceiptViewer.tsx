@@ -187,6 +187,16 @@ export function ReceiptViewer({
               className="hidden h-full min-h-[460px] w-full rounded border border-slate-200 bg-white md:block"
             />
           </>
+        ) : zoom === 100 && rotation === 0 ? (
+          <div className="m-auto flex w-full items-center justify-center">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={resolvedUrl}
+              alt={fileName || "Uploaded receipt preview"}
+              onLoad={handleImageLoad}
+              className="max-h-[540px] max-w-full rounded border border-slate-200 bg-white object-contain shadow-sm"
+            />
+          </div>
         ) : (
           <div
             className="relative m-auto shrink-0"
