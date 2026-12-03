@@ -13,18 +13,20 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Zero-Click Expense | Notes de frais & flotte",
+  title: "Zero-Click Expense | Accounting & Receipt Review",
   description:
-    "Saisie des justificatifs, imputation analytique et suivi des frais de flotte.",
+    "Open-source receipt capture, SYSCOHADA/PCG imputation, tax verification, and split-screen accounting review.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
-      lang="fr"
+      lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="min-h-full flex flex-col">{children}</body>
+      <body className="min-h-full flex flex-col bg-[#f6f7f9] text-slate-900">
+        {children}
+      </body>
     </html>
   );
 }

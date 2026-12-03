@@ -3,39 +3,62 @@
 ![CI](https://github.com/NasserWalid/zero-click-expense/actions/workflows/ci.yml/badge.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Zero-Click Expense** is a full-stack open-source fleet expense tracking and receipt parsing application built with FastAPI, SQLite (WAL), Next.js 16, and Docker Compose. Upload a receipt (JPEG, PNG, WebP, or PDF), extract structured expense fields via an AI vision provider (or automatic demo mode), persist entries in SQLite, and manage approval workflows (`pending`, `approved`, `rejected`) from the web ledger.
+**Zero-Click Expense** is an open-source accounting and receipt review platform built with FastAPI, SQLAlchemy 2, SQLite (WAL), Next.js 16, and Docker Compose. It combines persistent receipt storage, a **SYSCOHADA / PCG** imputation engine with custom rules, automatic VAT math verification, multi-provider AI extraction (with explicit demo mode fallback), and a split-screen accounting review workspace.
+
+## System Architecture
+
+```mermaid
+flowchart LR
+  UI["Next.js 16 SaaS UI\n(/inbox · /expenses · /rules)"] -->|"REST JSON & Multipart"| API["FastAPI Modular API\n(routers/expenses · rules · receipts)"]
+  API -->|"Persist & SHA-256"| STORE["ReceiptStorage\n(LocalReceiptStorage / S3-ready)"]
+  API -->|"Extract Receipt"| AI["Multi-Provider AI Parser\n(Anthropic · OpenAI · Demo Fallback)"]
+  API -->|"Impute & Verify VAT"| ACCT["Accounting Engine\n(SYSCOHADA / PCG + Custom Rules)"]
+  API -->|"SQLAlchemy 2 ORM"| DB["SQLite (WAL Mode)\nExpense · LineItem · AccountingRule"]
+```
+
+## Core Capabilities
+
+- **Split-Screen Review Inbox (`/inbox`)**: Inspect stored receipt images (Zoom +/-, Reset, Rotate) or PDFs side-by-side with an editable accounting form, per-field confidence highlights (`< 80%`), live HT/VAT/TTC balance checks, editable line items, and keyboard triage shortcuts (`A` approve, `R` reject, `J`/`K` next/previous).
+- **Persistent Receipt Storage (`services/storage.py`)**: Files uploaded via `/api/v1/expenses/extract` are hashed (SHA-256), stored under sanitized `<uuid>.<ext>` keys inside `STORAGE_DIR`, and served safely via `GET /api/v1/receipts/{storage_key}` with path traversal protection.
+- **SYSCOHADA & PCG Accounting Engine (`services/accounting.py`)**: Built-in charts of accounts for `SYSCOHADA` (`605300`, `625100`, `628100`, `604700`, `636000`, `445200`, …) and `PCG` (`606100`, `625100`, `626000`, `606400`, `625600`, `445660`, …), custom priority-ordered merchant rules (`/rules`), and automatic `tax_mismatch_flag` detection (`|HT + VAT - TTC| > 0.02`).
+- **Multi-Currency Expense Ledger (`/expenses`)**: Filter by status, category, standard (`SYSCOHADA`/`PCG`), or search query (merchant, invoice number, account code) with dynamic HT, VAT, and TTC totals across `XOF`, `EUR`, and `USD`.
+- **Multi-Provider AI Extraction with Explicit Demo Mode**: Uses live vision APIs when `AI_PROVIDER=anthropic` or `openai` is configured with an API key; otherwise transparently runs in realistic `demo` mode with an in-app notice and varied scenarios.
 
 ## Tech Stack
 
 | Layer | Technology | Details |
 |-------|------------|---------|
-| Backend API | FastAPI + Pydantic v2 + Uvicorn | Typed REST endpoints, OpenAPI docs, env-driven CORS (Python 3.11) |
-| Persistence | SQLAlchemy 2 + SQLite (WAL) | Transactional storage with `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, and automatic default seeding |
-| AI Extraction | Multi-provider (`httpx`) | Supports `anthropic`, `openai`, and explicit `demo` fallback with MIME & 10 MB upload guards |
-| Frontend | Next.js 16 + React 19 + Tailwind CSS 4 | TypeScript web UI connected to SQLite CRUD endpoints with live health/demo indicators |
-| Containers | Docker + Docker Compose | `api` (`:8000`, with healthcheck) and `frontend` (`:3000`, build-time `NEXT_PUBLIC_API_URL`) |
-| Testing & CI | Pytest + HTTPX + GitHub Actions | Backend unit/integration tests, ESLint, Next.js typegen + TypeScript check, production build, Compose validation |
+| Backend API | FastAPI + Pydantic v2 + Uvicorn | Modular routers (`expenses`, `rules`, `receipts`), env-driven CORS (Python 3.11) |
+| Persistence | SQLAlchemy 2 + SQLite (WAL) | `Expense`, `ExpenseLineItem` (cascade), `AccountingRule`, `User`, `Vehicle`, startup seed |
+| File Storage | `LocalReceiptStorage` | UUID-named receipt files + SHA-256 checksums + strict traversal guards (S3/MinIO-ready ABC) |
+| AI Extraction | `httpx` AsyncClient | Anthropic Messages, OpenAI Chat Completions, and deterministic demo fallback |
+| Frontend | Next.js 16 + React 19 + Tailwind CSS 4 | App Router (`/inbox`, `/expenses`, `/rules`), institutional dense layout, `tabular-nums` |
+| Containers & CI | Docker Compose + GitHub Actions | Named volume `expense_data:/app/data`, API healthcheck, `pytest`, `eslint`, `tsc`, `next build` |
 
 ## Project Structure
 
 ```text
 .
-├── core/                  # Database engine, SQLite WAL pragmas, default seed helper
-├── models/                # SQLAlchemy ORM models (User, Vehicle, Expense) and PCG account mapping
+├── core/                  # Database engine, SQLite WAL pragmas, baseline & demo seed
+├── models/                # SQLAlchemy ORM models (Expense, ExpenseLineItem, AccountingRule, User, Vehicle)
+├── routers/               # Modular FastAPI routers (expenses.py, rules.py, receipts.py)
 ├── schemas/               # Pydantic v2 request/response schemas and enums
-├── services/              # Multi-provider AI receipt extractor (demo, anthropic, openai)
-├── tests/                 # Pytest suite (health, CRUD, upload validation, AI demo/live)
-├── frontend/              # Next.js 16 / React 19 / Tailwind CSS 4 application
-├── main.py                # FastAPI app entrypoint, CORS config, and HTTP routes
+├── services/              # storage.py, accounting.py (SYSCOHADA/PCG), ai_extractor.py
+├── tests/                 # Pytest suites (API CRUD, storage/rules, extraction demo/live)
+├── frontend/
+│   ├── app/               # Next.js App Router (/inbox, /expenses, /rules)
+│   ├── components/        # AppShell, ReceiptViewer, ReviewInbox
+│   └── lib/               # Typed API client and shared TypeScript types
+├── main.py                # FastAPI entrypoint, CORS, /health, router registration
 ├── Dockerfile             # Backend container image (python:3.11-slim)
-├── docker-compose.yml     # Full-stack orchestration with API healthcheck
+├── docker-compose.yml     # Full-stack orchestration with named volume & healthcheck
 ├── .env.example           # Environment variables reference
 └── requirements.txt       # Pinned Python dependencies
 ```
 
 ## Quick Start
 
-### 1. Clone the repository
+### 1. Clone and configure
 
 ```bash
 git clone https://github.com/NasserWalid/zero-click-expense.git
@@ -49,11 +72,12 @@ cp .env.example .env
 docker compose up --build
 ```
 
-- **Web UI**: http://localhost:3000
-- **API**: http://localhost:8000
-- **Interactive API Docs (Swagger)**: http://localhost:8000/docs
+- **Web App (Review Inbox)**: http://localhost:3000/inbox
+- **Expense Ledger**: http://localhost:3000/expenses
+- **Accounting Rules**: http://localhost:3000/rules
+- **API & Swagger Docs**: http://localhost:8000/docs
 
-For self-hosting behind a custom host or reverse proxy, configure `CORS_ORIGINS` and `NEXT_PUBLIC_API_URL` in `.env` before rebuilding:
+For self-hosting behind a custom domain or reverse proxy, set `CORS_ORIGINS` and `NEXT_PUBLIC_API_URL` in `.env` before building:
 
 ```bash
 CORS_ORIGINS=https://expenses.example.com
@@ -80,66 +104,43 @@ npm ci
 npm run dev
 ```
 
-By default, the frontend targets `http://localhost:8000` (override with `NEXT_PUBLIC_API_URL`).
-
 ## API Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/health` | Health probe returning API status, SQLite connectivity, active AI provider/mode (`demo` or `live`), and default currency |
-| `POST` | `/api/v1/expenses/extract` | Upload a receipt (`receipt` multipart field: JPEG, PNG, WebP, or PDF, max 10 MB) and return typed extraction data with `mode` and optional `notice` |
-| `POST` | `/api/v1/expenses/` | Persist a new expense in SQLite (auto-fills default seeded user/vehicle, currency, and accounting code when omitted) |
-| `GET` | `/api/v1/expenses/` | List persisted expenses ordered by newest first (`skip`, `limit`, optional `status` filter) |
-| `GET` | `/api/v1/expenses/{expense_id}` | Retrieve a single expense by ID |
-| `PATCH` | `/api/v1/expenses/{expense_id}` | Update status (`pending`, `approved`, `rejected`) or edit expense fields |
-| `DELETE` | `/api/v1/expenses/{expense_id}` | Delete an expense from SQLite (`204 No Content`) |
-
-## Environment Variables
-
-See [`.env.example`](.env.example) for the complete reference:
-
-- `DATABASE_URL` — SQLAlchemy connection string (defaults to `sqlite:///./zero_click_expense.db`; set to `sqlite:////app/data/zero_click_expense.db` in Docker Compose).
-- `CORS_ORIGINS` — Comma-separated allowed browser origins (defaults to `http://localhost:3000`).
-- `DEFAULT_CURRENCY` — Default 3-letter ISO 4217 currency code shared across backend and frontend (defaults to `EUR`, supports e.g. `XOF`).
-- `AI_PROVIDER` — Extraction provider: `demo` (default), `anthropic`, or `openai`. Automatically falls back to `demo` when no matching API key is set.
-- `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` — Provider API keys for live vision extraction (optional; leave empty for demo mode).
-- `NEXT_PUBLIC_API_URL` — Public backend base URL baked into the Next.js frontend (defaults to `http://localhost:8000`).
+| `GET` | `/health` | API status, SQLite check, active AI provider/mode, default currency & accounting standard |
+| `POST` | `/api/v1/expenses/extract` | Validate (JPEG/PNG/WebP/PDF, <= 10 MB), persist file with SHA-256, extract structured invoice & line items |
+| `GET` | `/api/v1/receipts/{storage_key}` | Serve stored receipt inline with path traversal protection |
+| `GET` | `/api/v1/expenses/` | List expenses with `status`, `category`, `accounting_standard`, `search`, and sorting |
+| `POST` | `/api/v1/expenses/` | Create expense with `line_items`, auto-imputation, and VAT balance check |
+| `GET` | `/api/v1/expenses/{id}` | Retrieve expense with nested `line_items` |
+| `PATCH` | `/api/v1/expenses/{id}` | Update fields, line items, status (`approved`/`rejected`), and recompute `tax_mismatch_flag` |
+| `DELETE` | `/api/v1/expenses/{id}` | Delete expense (cascades line items) |
+| `GET` | `/api/v1/accounting/standards` | Retrieve built-in `SYSCOHADA` and `PCG` charts of accounts |
+| `GET/POST/PATCH/DELETE` | `/api/v1/accounting-rules` | Manage custom priority-ordered imputation rules |
 
 ## Testing & Verification
 
-### Backend tests
-
 ```bash
+# Backend tests
 PYTHONPATH=. pytest -v
-```
 
-### Frontend lint, type-check, and build
-
-```bash
+# Frontend lint, typegen, type-check, and production build
 cd frontend
 npm run lint
 npx next typegen
 npx tsc --noEmit
 npm run build
-```
 
-### Docker Compose validation
-
-```bash
+# Docker Compose validation
 docker compose config
 ```
 
-## Current Status & Roadmap
+## Roadmap
 
-### Operational Today
-- **Full SQLite WAL Persistence & Approval Workflow**: Receipts extracted from the UI are persisted via `/api/v1/expenses/`, survive reloads, and can be approved (`approved`), rejected (`rejected`), filtered, or deleted directly from the web ledger.
-- **Multi-Provider AI Receipt Extraction with Explicit Demo Mode**: Configure `AI_PROVIDER=anthropic` or `AI_PROVIDER=openai` with the corresponding API key for live vision extraction (`mode: "live"`). Without an API key (or with `AI_PROVIDER=demo`), the backend safely falls back to deterministic demo extraction (`mode: "demo"`) and the UI displays an explicit demo banner.
-- **Configurable Self-Hosting & Hardened CI**: Environment-driven `CORS_ORIGINS`, build-time `NEXT_PUBLIC_API_URL`, Docker API healthcheck, and CI running `pytest`, `eslint`, `next typegen` + `tsc`, `next build`, and `docker compose config`.
-
-### Next Milestones
-- Authentication, multi-user roles, and fleet vehicle management endpoints (`/api/v1/users`, `/api/v1/vehicles`).
-- Receipt file object storage (local volume / S3-compatible bucket) and side-by-side preview in the review ledger.
-- Accounting exports (FEC / CSV) and PostgreSQL migration path via Alembic.
+- S3 / MinIO `ReceiptStorage` adapter and SHA-256 duplicate receipt detection warnings.
+- Accounting exports (FEC, SYSCOHADA journal CSV, Sage / Odoo templates).
+- Role-based authentication, multi-entity workspaces, and PostgreSQL / Alembic migration path.
 
 ## License
 
