@@ -6,8 +6,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from core.database import Base, SessionLocal, engine, get_db, seed_default_records
+from core.database import (
+    Base,
+    SessionLocal,
+    engine,
+    ensure_schema_columns,
+    get_db,
+    seed_default_records,
+)
 from routers.expenses import router as expenses_router
+from routers.ingest import router as ingest_router
+from routers.integrations import router as integrations_router
+from routers.policies import router as policies_router
 from routers.receipts import router as receipts_router
 from routers.rules import router as rules_router
 from schemas.api_schemas import AccountingStandard, HealthResponse, get_default_currency
@@ -24,6 +34,7 @@ def parse_cors_origins() -> list[str]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_schema_columns(engine)
     db = SessionLocal()
     try:
         seed_default_records(db)
@@ -34,7 +45,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Zero-Click Expense — Accounting & Receipt Review API",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -49,6 +60,9 @@ app.add_middleware(
 app.include_router(expenses_router)
 app.include_router(receipts_router)
 app.include_router(rules_router)
+app.include_router(policies_router)
+app.include_router(integrations_router)
+app.include_router(ingest_router)
 
 
 @app.get("/health", response_model=HealthResponse)

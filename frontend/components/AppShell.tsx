@@ -81,6 +81,17 @@ export function AppShell({
       ),
     },
     {
+      href: "/policies",
+      label: "Spend Policies",
+      badge: null,
+      icon: (
+        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+          <path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z" strokeLinejoin="round" />
+          <path d="M9.5 12.2l1.8 1.8 3.5-3.8" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      ),
+    },
+    {
       href: "/rules",
       label: "Accounting Rules",
       badge: null,
@@ -90,6 +101,16 @@ export function AppShell({
           <circle cx="16" cy="7" r="2" />
           <circle cx="10" cy="12" r="2" />
           <circle cx="18" cy="17" r="2" />
+        </svg>
+      ),
+    },
+    {
+      href: "/integrations",
+      label: "Integrations",
+      badge: null,
+      icon: (
+        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+          <path d="M9 12h6M7 8l-3 4 3 4M17 8l3 4-3 4" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       ),
     },

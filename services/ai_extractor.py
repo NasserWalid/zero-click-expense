@@ -54,6 +54,18 @@ EXTRACTION_PROMPT = (
 )
 
 
+TEXT_EXTRACTION_PROMPT = (
+    "The following is a payment notification (Wave, Orange Money, bank/card SMS or an emailed receipt). "
+    "Reply with ONLY a valid JSON object containing: "
+    '"merchant" (string), "invoice_number" (string or null), "invoice_date" (YYYY-MM-DD or null), '
+    '"currency" (XOF, EUR or USD), "amount_ttc" (positive number: the amount actually paid, excluding fees), '
+    '"amount_ht" (number or null), "tax_rate" (number or null), "tax_amount" (number or null), '
+    '"category" (one of: fuel, toll, maintenance, telecom, office_supplies, meal, lodging, other), '
+    '"payment_method" (one of: card, cash, bank_transfer, mobile_money, other), '
+    '"confidence_score" (float 0.0-1.0), "field_confidences" (object of floats). No markdown.'
+)
+
+
 def resolve_ai_runtime() -> tuple[str, ExtractionMode]:
     """Return active (provider_name, mode) from environment configuration."""
     provider = os.getenv("AI_PROVIDER", "demo").strip().lower()
@@ -552,3 +564,56 @@ class ReceiptAIParser:
             raise ValueError("OpenAI response contained no choices")
         content = choices[0].get("message", {}).get("content", "")
         return _parse_json_object(content)
+
+    async def extract_text_payload(self, text: str) -> Optional[dict[str, Any]]:
+        """Live-mode fallback: structure a free-text message (SMS / email) with the AI provider.
+
+        Returns None in demo mode so callers can report a clean parsing failure.
+        """
+        provider, mode = resolve_ai_runtime()
+        if mode != ExtractionMode.live:
+            return None
+
+        prompt = (
+            f"{TEXT_EXTRACTION_PROMPT}\n\nMessage:\n\"\"\"\n{text}\n\"\"\""
+        )
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            if provider == "anthropic":
+                response = await client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "x-api-key": os.getenv("ANTHROPIC_API_KEY", "").strip(),
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json",
+                    },
+                    json={
+                        "model": os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-latest"),
+                        "max_tokens": 1024,
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+                response.raise_for_status()
+                chunks = [
+                    block.get("text", "")
+                    for block in response.json().get("content", [])
+                    if isinstance(block, dict) and block.get("type") == "text"
+                ]
+                return _parse_json_object("\n".join(chunks))
+
+            response = await client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '').strip()}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                    "response_format": {"type": "json_object"},
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+            )
+            response.raise_for_status()
+            choices = response.json().get("choices", [])
+            if not choices:
+                raise ValueError("OpenAI response contained no choices")
+            return _parse_json_object(choices[0].get("message", {}).get("content", ""))

@@ -18,8 +18,11 @@ import {
   CATEGORY_OPTIONS,
   CURRENCY_OPTIONS,
   LOW_CONFIDENCE_THRESHOLD,
+  MAX_BATCH_FILES,
   MAX_UPLOAD_BYTES,
   PAYMENT_METHOD_OPTIONS,
+  PolicyBlockError,
+  batchExtractReceipts,
   createExpense,
   deleteExpense,
   extractReceipt,
@@ -27,11 +30,13 @@ import {
   fetchExpenses,
   fetchHealth,
   formatMoney,
+  sourceChannelLabel,
   updateExpense,
 } from "@/lib/api";
 import type {
   AccountDefinition,
   AccountingStandard,
+  BatchExtractResponse,
   ExpenseLineItem,
   ExpenseRecord,
   ExpenseStatus,
@@ -44,7 +49,14 @@ function hasLowConfidence(expense: ExpenseRecord): boolean {
   if (values.length > 0) {
     return values.some((v) => v < LOW_CONFIDENCE_THRESHOLD);
   }
-  return typeof expense.confidence_score === "number" && expense.confidence_score < LOW_CONFIDENCE_THRESHOLD;
+  return (
+    typeof expense.confidence_score === "number" &&
+    expense.confidence_score < LOW_CONFIDENCE_THRESHOLD
+  );
+}
+
+function hasBlockingFlags(expense: ExpenseRecord): boolean {
+  return (expense.policy_flags || []).some((f) => f.severity === "blocking");
 }
 
 function ConfidenceTag({ score }: { score?: number }) {
@@ -70,8 +82,13 @@ interface ReviewFormProps {
   saving: boolean;
   hasPrev: boolean;
   hasNext: boolean;
-  onSave: (id: number, payload: Parameters<typeof updateExpense>[1], nextStatus?: ExpenseStatus) => Promise<void>;
+  onSave: (
+    id: number,
+    payload: Parameters<typeof updateExpense>[1],
+    nextStatus?: ExpenseStatus
+  ) => Promise<void>;
   onDelete: (id: number) => Promise<void>;
+  onJumpToExpense: (targetId: number) => void;
   onPrev: () => void;
   onNext: () => void;
 }
@@ -84,6 +101,7 @@ function ExpenseReviewForm({
   hasNext,
   onSave,
   onDelete,
+  onJumpToExpense,
   onPrev,
   onNext,
 }: ReviewFormProps) {
@@ -108,6 +126,11 @@ function ExpenseReviewForm({
     expense.line_items.length > 0 ? expense.line_items : []
   );
 
+  const [overrideOpen, setOverrideOpen] = useState(false);
+  const [overrideReason, setOverrideReason] = useState(expense.override_reason ?? "");
+  const [overrideError, setOverrideError] = useState<string | null>(null);
+  const overrideInputRef = useRef<HTMLInputElement>(null);
+
   const availableAccounts = useMemo(
     () => (standards[accountingStandard] || []).filter((a) => !a.is_tax_account),
     [standards, accountingStandard]
@@ -119,6 +142,10 @@ function ExpenseReviewForm({
   const numRate = Number.parseFloat(taxRate) || 0;
   const taxDelta = Math.round((numHt + numTax - numTtc) * 100) / 100;
   const isTaxMismatch = Math.abs(taxDelta) > 0.02;
+
+  const policyFlags = expense.policy_flags || [];
+  const blockingFlags = policyFlags.filter((f) => f.severity === "blocking");
+  const isBlocked = blockingFlags.length > 0;
 
   const conf = expense.field_confidences || {};
   const fieldCls = (fieldName: string) => {
@@ -132,7 +159,7 @@ function ExpenseReviewForm({
   };
 
   const buildPayload = useCallback(
-    (statusOverride?: ExpenseStatus) => {
+    (statusOverride?: ExpenseStatus, withOverride = false) => {
       const selectedAccount = availableAccounts.find((a) => a.code === accountCode);
       return {
         merchant: merchant.trim() || "Unknown Merchant",
@@ -151,6 +178,8 @@ function ExpenseReviewForm({
         tax_amount: numTax,
         amount_ttc: numTtc > 0 ? numTtc : 0.01,
         status: statusOverride,
+        override_policy_blocks: withOverride,
+        override_reason: withOverride ? overrideReason.trim() : undefined,
         line_items: lineItems
           .filter((item) => item.description.trim().length > 0)
           .map((item) => ({
@@ -180,8 +209,38 @@ function ExpenseReviewForm({
       numTax,
       numTtc,
       lineItems,
+      overrideReason,
     ]
   );
+
+  const attemptApprove = useCallback(async () => {
+    if (isBlocked) {
+      if (!overrideOpen) {
+        setOverrideOpen(true);
+        setOverrideError(null);
+        setTimeout(() => overrideInputRef.current?.focus(), 0);
+        return;
+      }
+      if (!overrideReason.trim()) {
+        setOverrideError("Provide an override reason to approve a policy-blocked expense.");
+        overrideInputRef.current?.focus();
+        return;
+      }
+      setOverrideError(null);
+      await onSave(expense.id, buildPayload("approved", true), "approved");
+      return;
+    }
+
+    try {
+      await onSave(expense.id, buildPayload("approved", false), "approved");
+    } catch (err) {
+      if (err instanceof PolicyBlockError) {
+        setOverrideOpen(true);
+        setOverrideError(err.message);
+        setTimeout(() => overrideInputRef.current?.focus(), 0);
+      }
+    }
+  }, [isBlocked, overrideOpen, overrideReason, onSave, expense.id, buildPayload]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -200,7 +259,7 @@ function ExpenseReviewForm({
       const key = e.key.toLowerCase();
       if (key === "a") {
         e.preventDefault();
-        void onSave(expense.id, buildPayload("approved"), "approved");
+        void attemptApprove();
       } else if (key === "r") {
         e.preventDefault();
         void onSave(expense.id, buildPayload("rejected"), "rejected");
@@ -215,7 +274,7 @@ function ExpenseReviewForm({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expense.id, saving, hasNext, hasPrev, onNext, onPrev, onSave, buildPayload]);
+  }, [expense.id, saving, hasNext, hasPrev, onNext, onPrev, onSave, buildPayload, attemptApprove]);
 
   const handleStandardChange = (nextStd: AccountingStandard) => {
     setAccountingStandard(nextStd);
@@ -280,13 +339,16 @@ function ExpenseReviewForm({
 
   return (
     <div className="flex h-full flex-col overflow-hidden rounded-lg border border-slate-200 bg-white">
-      <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-3.5 py-2">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-200 bg-slate-50 px-3.5 py-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <span className="font-mono text-xs font-semibold text-slate-600">#{expense.id}</span>
           <span
             className={`rounded border px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${statusPill}`}
           >
             {expense.status}
+          </span>
+          <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+            {sourceChannelLabel(expense.source_channel)}
           </span>
           <span className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-700">
             {expense.extraction_mode}
@@ -303,6 +365,60 @@ function ExpenseReviewForm({
       </div>
 
       <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
+        {/* Duplicates & Policy Checks Panel */}
+        {(policyFlags.length > 0 || expense.duplicate_of_id !== null) && (
+          <div
+            data-testid="policy-checks-panel"
+            className={`rounded-md border p-2.5 ${
+              isBlocked
+                ? "border-rose-300 bg-rose-50/80"
+                : "border-amber-300 bg-amber-50/70"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p
+                className={`text-[10px] font-semibold uppercase tracking-wider ${
+                  isBlocked ? "text-rose-900" : "text-amber-900"
+                }`}
+              >
+                Duplicates &amp; Policy Checks ({policyFlags.length})
+              </p>
+              {expense.duplicate_of_id !== null && (
+                <button
+                  type="button"
+                  onClick={() => onJumpToExpense(expense.duplicate_of_id!)}
+                  className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-800 hover:bg-slate-100"
+                >
+                  Open original #{expense.duplicate_of_id}
+                </button>
+              )}
+            </div>
+            <ul className="mt-1.5 space-y-1">
+              {policyFlags.map((flag, idx) => (
+                <li key={`${flag.code}-${idx}`} className="flex items-start gap-1.5 text-[11px]">
+                  <span
+                    className={`mt-0.5 shrink-0 rounded px-1.5 py-0.25 font-mono text-[10px] font-semibold uppercase ${
+                      flag.severity === "blocking"
+                        ? "bg-rose-600 text-white"
+                        : "bg-amber-200 text-amber-950"
+                    }`}
+                  >
+                    {flag.severity}
+                  </span>
+                  <span className={flag.severity === "blocking" ? "text-rose-950" : "text-amber-950"}>
+                    {flag.message}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {expense.override_reason && (
+              <p className="mt-1.5 border-t border-slate-200/70 pt-1 text-[11px] text-slate-700">
+                <strong className="font-semibold">Recorded override:</strong> {expense.override_reason}
+              </p>
+            )}
+          </div>
+        )}
+
         {/* Core vendor & document fields */}
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <div className="sm:col-span-2">
@@ -535,9 +651,9 @@ function ExpenseReviewForm({
         </div>
 
         {/* Editable Line Items */}
-        <div className="rounded-md border border-slate-200 bg-white p-3">
-          <div className="mb-2 flex items-center justify-between">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+        <div className="rounded-md border border-slate-200 bg-white p-2.5">
+          <div className="mb-1.5 flex items-center justify-between">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
               Line Items ({lineItems.length})
             </p>
             <button
@@ -552,11 +668,11 @@ function ExpenseReviewForm({
           {lineItems.length === 0 ? (
             <p className="text-xs text-slate-400">No itemized lines recorded.</p>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               {lineItems.map((item, idx) => (
                 <div
                   key={idx}
-                  className="grid grid-cols-12 items-center gap-1.5 rounded border border-slate-100 bg-slate-50/70 p-2"
+                  className="grid grid-cols-12 items-center gap-1.5 rounded border border-slate-100 bg-slate-50/70 p-1.5"
                 >
                   <input
                     type="text"
@@ -609,18 +725,76 @@ function ExpenseReviewForm({
           )}
         </div>
 
+        {/* Raw ingested message (SMS / Webhook) */}
+        {expense.raw_payload && (
+          <div className="rounded-md border border-slate-200 bg-slate-50 p-2.5">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              Source Payload
+            </p>
+            <p className="mt-1 break-words font-mono text-[11px] leading-relaxed text-slate-700">
+              {expense.raw_payload}
+            </p>
+          </div>
+        )}
+
         {/* Reviewer Notes */}
         <div>
-          <label className="text-xs font-medium text-slate-600">Reviewer Notes</label>
+          <label className="text-[11px] font-medium text-slate-600">Reviewer Notes</label>
           <textarea
             rows={2}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
             placeholder="Audit trail comment or exception note..."
-            className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+            className="mt-0.5 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
           />
         </div>
       </div>
+
+      {/* Inline Policy Override Prompt */}
+      {overrideOpen && (
+        <div
+          data-testid="override-prompt"
+          className="border-t border-rose-200 bg-rose-50 px-3.5 py-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-[11px] font-semibold text-rose-900">
+              Override reason required to approve blocked expense
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                setOverrideOpen(false);
+                setOverrideError(null);
+              }}
+              className="text-[11px] text-rose-700 underline"
+            >
+              Cancel
+            </button>
+          </div>
+          <div className="mt-1.5 flex gap-1.5">
+            <input
+              ref={overrideInputRef}
+              type="text"
+              value={overrideReason}
+              onChange={(e) => {
+                setOverrideReason(e.target.value);
+                setOverrideError(null);
+              }}
+              placeholder="e.g. Verified distinct purchase with fleet manager"
+              className="min-w-0 flex-1 rounded border border-rose-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-rose-600 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void attemptApprove()}
+              className="shrink-0 rounded bg-rose-700 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
+            >
+              Override &amp; Approve
+            </button>
+          </div>
+          {overrideError && <p className="mt-1 text-[11px] text-rose-800">{overrideError}</p>}
+        </div>
+      )}
 
       {/* Sticky action footer */}
       <div className="border-t border-slate-200 bg-slate-50 px-3.5 py-2">
@@ -667,11 +841,13 @@ function ExpenseReviewForm({
             <button
               type="button"
               disabled={saving}
-              onClick={() => void onSave(expense.id, buildPayload("approved"), "approved")}
-              className="rounded bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              title="Approve (A)"
+              onClick={() => void attemptApprove()}
+              className={`rounded px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50 ${
+                isBlocked ? "bg-rose-700 hover:bg-rose-800" : "bg-slate-900 hover:bg-slate-800"
+              }`}
+              title={isBlocked ? "Blocked by policy — requires override (A)" : "Approve (A)"}
             >
-              Approve (A)
+              {isBlocked ? "Override (A)" : "Approve (A)"}
             </button>
           </div>
         </div>
@@ -699,6 +875,7 @@ export function ReviewInbox() {
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [batchSummary, setBatchSummary] = useState<BatchExtractResponse | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -752,56 +929,87 @@ export function ReviewInbox() {
     ? queueItems.findIndex((e) => e.id === activeExpense.id)
     : -1;
 
-  const processUpload = async (candidate: File | null) => {
-    if (!candidate || uploading) return;
-    if (candidate.type && !ALLOWED_MIME_TYPES.has(candidate.type)) {
-      setBannerError("Unsupported file type. Upload JPEG, PNG, WebP, or PDF.");
-      return;
-    }
-    if (candidate.size > MAX_UPLOAD_BYTES) {
-      setBannerError("File exceeds 10 MB limit.");
+  const processFiles = async (fileList: FileList | File[] | null) => {
+    const files = fileList ? Array.from(fileList) : [];
+    if (files.length === 0 || uploading) return;
+
+    if (files.length > MAX_BATCH_FILES) {
+      setBannerError(`Maximum ${MAX_BATCH_FILES} files per batch.`);
       return;
     }
 
     setUploading(true);
     setBannerError(null);
     setFeedback(null);
-    try {
-      const extracted = await extractReceipt(candidate, health?.default_accounting_standard);
-      const saved = await createExpense({
-        merchant: extracted.merchant,
-        invoice_number: extracted.invoice_number,
-        invoice_date: extracted.invoice_date,
-        amount_ht: extracted.amount_ht,
-        tax_rate: extracted.tax_rate,
-        tax_amount: extracted.tax_amount,
-        amount_ttc: extracted.amount_ttc,
-        currency: extracted.currency,
-        category: extracted.category,
-        account_code: extracted.account_code,
-        account_label: extracted.account_label,
-        payment_method: extracted.payment_method,
-        accounting_standard: extracted.accounting_standard,
-        cost_center: extracted.cost_center,
-        confidence_score: extracted.confidence_score,
-        field_confidences: extracted.field_confidences,
-        receipt_url: extracted.receipt_url,
-        receipt_storage_key: extracted.receipt_storage_key,
-        receipt_mime_type: extracted.mime_type,
-        file_name: candidate.name,
-        file_sha256: extracted.file_sha256,
-        extraction_mode: extracted.mode,
-        status: "pending",
-        line_items: extracted.line_items,
-      });
 
-      setExpenses((prev) => [saved, ...prev]);
-      setSelectedId(saved.id);
-      setFeedback(
-        extracted.mode === "demo"
-          ? `Uploaded & extracted in Demo Mode — ${saved.merchant} ready for review.`
-          : `Uploaded & extracted via ${extracted.provider} — ${saved.merchant} ready for review.`
-      );
+    try {
+      if (files.length === 1) {
+        const candidate = files[0];
+        if (candidate.type && !ALLOWED_MIME_TYPES.has(candidate.type)) {
+          setBannerError("Unsupported file type. Upload JPEG, PNG, WebP, or PDF.");
+          return;
+        }
+        if (candidate.size > MAX_UPLOAD_BYTES) {
+          setBannerError("File exceeds 10 MB limit.");
+          return;
+        }
+
+        const extracted = await extractReceipt(candidate, health?.default_accounting_standard);
+        const saved = await createExpense({
+          merchant: extracted.merchant,
+          invoice_number: extracted.invoice_number,
+          invoice_date: extracted.invoice_date,
+          amount_ht: extracted.amount_ht,
+          tax_rate: extracted.tax_rate,
+          tax_amount: extracted.tax_amount,
+          amount_ttc: extracted.amount_ttc,
+          currency: extracted.currency,
+          category: extracted.category,
+          account_code: extracted.account_code,
+          account_label: extracted.account_label,
+          payment_method: extracted.payment_method,
+          accounting_standard: extracted.accounting_standard,
+          cost_center: extracted.cost_center,
+          confidence_score: extracted.confidence_score,
+          field_confidences: extracted.field_confidences,
+          receipt_url: extracted.receipt_url,
+          receipt_storage_key: extracted.receipt_storage_key,
+          receipt_mime_type: extracted.mime_type,
+          file_name: candidate.name,
+          file_sha256: extracted.file_sha256,
+          extraction_mode: extracted.mode,
+          source_channel: "manual_upload",
+          status: "pending",
+          line_items: extracted.line_items,
+        });
+
+        setBatchSummary(null);
+        setExpenses((prev) => [saved, ...prev]);
+        setSelectedId(saved.id);
+        setFeedback(
+          extracted.mode === "demo"
+            ? `Uploaded & extracted in Demo Mode — ${saved.merchant} ready for review.`
+            : `Uploaded & extracted via ${extracted.provider} — ${saved.merchant} ready for review.`
+        );
+      } else {
+        const report = await batchExtractReceipts(files, health?.default_accounting_standard);
+        setBatchSummary(report);
+        const refreshed = await fetchExpenses();
+        setExpenses(refreshed);
+        const preferred =
+          report.results.find(
+            (r) => r.expense_id !== null && r.flags.some((f) => f.severity === "blocking")
+          ) ??
+          report.results.find((r) => r.outcome === "duplicate_flagged" && r.expense_id) ??
+          report.results.find((r) => r.expense_id !== null);
+        if (preferred?.expense_id) {
+          setSelectedId(preferred.expense_id);
+        }
+        setFeedback(
+          `Batch processed ${report.total} files: ${report.created} created, ${report.duplicate_flagged} duplicate flagged, ${report.rejected} rejected.`
+        );
+      }
+
       if (fileInputRef.current) fileInputRef.current.value = "";
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "Upload failed.");
@@ -811,13 +1019,21 @@ export function ReviewInbox() {
   };
 
   const handleFileInput = (e: ChangeEvent<HTMLInputElement>) => {
-    void processUpload(e.target.files?.[0] ?? null);
+    void processFiles(e.target.files);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
-    void processUpload(e.dataTransfer.files?.[0] ?? null);
+    void processFiles(e.dataTransfer.files);
+  };
+
+  const handleJumpToExpense = (targetId: number) => {
+    const existsInPending = expenses.some((e) => e.id === targetId && e.status === "pending");
+    if (!existsInPending) {
+      setQueueFilter("all");
+    }
+    setSelectedId(targetId);
   };
 
   const handleSave = async (
@@ -845,6 +1061,10 @@ export function ReviewInbox() {
           : `Saved changes to expense #${id}.`
       );
     } catch (err) {
+      if (err instanceof PolicyBlockError) {
+        setBannerError(err.message);
+        throw err;
+      }
       setBannerError(err instanceof Error ? err.message : "Failed to save expense.");
     } finally {
       setSaving(false);
@@ -874,12 +1094,12 @@ export function ReviewInbox() {
       onQuickUploadClick={() => fileInputRef.current?.click()}
     >
       <div className="mx-auto flex h-full max-w-[1600px] flex-col gap-2.5 p-3">
-        {/* Top bar + quick upload dropzone */}
+        {/* Top bar + multi-file batch dropzone */}
         <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <h1 className="text-base font-semibold tracking-tight text-slate-900">Review Inbox</h1>
             <p className="text-xs text-slate-500">
-              Inspect stored receipts side-by-side, verify tax math, and post to SYSCOHADA or PCG.
+              Batch-upload receipts, resolve duplicates and policy alerts, and post to SYSCOHADA or PCG.
             </p>
           </div>
 
@@ -910,18 +1130,23 @@ export function ReviewInbox() {
               </span>
               <div>
                 <p className="font-medium text-slate-800">
-                  {uploading ? "Extracting & storing receipt…" : "Drop a receipt or click to upload"}
+                  {uploading
+                    ? "Processing receipts & policy checks…"
+                    : "Drop 1 to 20 receipts or click to batch-upload"}
                 </p>
-                <p className="text-[11px] text-slate-500">JPEG, PNG, WebP, or PDF · max 10 MB</p>
+                <p className="text-[11px] text-slate-500">
+                  JPEG, PNG, WebP, or PDF · max 10 MB each
+                </p>
               </div>
             </div>
             <input
               ref={fileInputRef}
               type="file"
+              multiple
               accept="image/jpeg,image/png,image/webp,application/pdf"
               onChange={handleFileInput}
               className="sr-only"
-              aria-label="Upload receipt file"
+              aria-label="Upload receipt files"
             />
           </div>
         </div>
@@ -938,6 +1163,82 @@ export function ReviewInbox() {
               or <code className="font-mono">OPENAI_API_KEY</code> is configured in{" "}
               <code className="font-mono">.env</code>. All uploads and edits persist to SQLite.
             </span>
+          </div>
+        )}
+
+        {/* Compact Batch Upload Summary */}
+        {batchSummary && (
+          <div
+            data-testid="batch-summary"
+            className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-slate-900">
+                  Batch Summary ({batchSummary.total} files)
+                </span>
+                <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] text-emerald-800">
+                  {batchSummary.created} created
+                </span>
+                <span className="rounded bg-rose-50 px-1.5 py-0.5 font-mono text-[11px] text-rose-800">
+                  {batchSummary.duplicate_flagged} duplicate
+                </span>
+                {batchSummary.rejected > 0 && (
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                    {batchSummary.rejected} rejected
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setBatchSummary(null)}
+                className="text-[11px] text-slate-500 underline hover:text-slate-800"
+              >
+                Dismiss
+              </button>
+            </div>
+            <div className="mt-1.5 overflow-x-auto">
+              <table className="w-full min-w-[500px] text-left text-[11px]">
+                <tbody className="divide-y divide-slate-100">
+                  {batchSummary.results.map((row, idx) => (
+                    <tr key={`${row.filename}-${idx}`}>
+                      <td className="py-1 pr-3 font-mono text-slate-800">{row.filename}</td>
+                      <td className="py-1 pr-3">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                            row.outcome === "created"
+                              ? "bg-emerald-50 text-emerald-700"
+                              : row.outcome === "duplicate_flagged"
+                              ? "bg-rose-100 text-rose-800"
+                              : "bg-slate-200 text-slate-700"
+                          }`}
+                        >
+                          {row.outcome}
+                        </span>
+                      </td>
+                      <td className="py-1 pr-3 text-slate-600">
+                        {row.outcome === "rejected"
+                          ? row.reason
+                          : row.duplicate_of_id
+                          ? `Duplicate of #${row.duplicate_of_id} (${row.merchant})`
+                          : `${row.merchant} · ${formatMoney(row.amount_ttc || 0, row.currency || "XOF")}`}
+                      </td>
+                      <td className="py-1 text-right">
+                        {row.expense_id && (
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToExpense(row.expense_id!)}
+                            className="font-medium text-slate-900 underline"
+                          >
+                            Inspect #{row.expense_id}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
@@ -1004,6 +1305,7 @@ export function ReviewInbox() {
                   queueItems.map((item) => {
                     const isSelected = activeExpense?.id === item.id;
                     const lowConf = hasLowConfidence(item);
+                    const blocked = hasBlockingFlags(item);
                     return (
                       <button
                         key={item.id}
@@ -1025,9 +1327,17 @@ export function ReviewInbox() {
                         </div>
                         <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
                           <span className="truncate font-mono">
-                            {item.account_code} · {item.invoice_date || "No date"}
+                            {item.account_code} · {sourceChannelLabel(item.source_channel)}
                           </span>
                           <span className="flex items-center gap-1">
+                            {blocked && (
+                              <span
+                                className="rounded bg-rose-100 px-1 py-0.5 font-mono text-[10px] font-semibold text-rose-800"
+                                title="Blocking policy alert"
+                              >
+                                BLK
+                              </span>
+                            )}
                             {item.tax_mismatch_flag && (
                               <span
                                 className="rounded bg-amber-100 px-1 py-0.5 font-mono text-[10px] font-semibold text-amber-800"
@@ -1066,7 +1376,7 @@ export function ReviewInbox() {
             <section className="lg:max-h-[calc(100vh-148px)]">
               {activeExpense ? (
                 <ExpenseReviewForm
-                  key={`${activeExpense.id}-${activeExpense.status}-${activeExpense.amount_ttc}-${activeExpense.account_code}`}
+                  key={`${activeExpense.id}-${activeExpense.status}-${activeExpense.amount_ttc}-${activeExpense.account_code}-${activeExpense.policy_flags.length}`}
                   expense={activeExpense}
                   standards={standards}
                   saving={saving}
@@ -1074,6 +1384,7 @@ export function ReviewInbox() {
                   hasNext={activeIndex >= 0 && activeIndex < queueItems.length - 1}
                   onSave={handleSave}
                   onDelete={handleDelete}
+                  onJumpToExpense={handleJumpToExpense}
                   onPrev={() => {
                     if (activeIndex > 0) setSelectedId(queueItems[activeIndex - 1].id);
                   }}
@@ -1088,7 +1399,7 @@ export function ReviewInbox() {
                   <div>
                     <p className="text-sm font-semibold text-slate-800">No receipt selected</p>
                     <p className="mt-1 text-xs text-slate-500">
-                      Select an item from the queue or upload a new receipt to begin accounting review.
+                      Select an item from the queue or upload receipts to begin accounting review.
                     </p>
                   </div>
                 </div>

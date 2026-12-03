@@ -3,6 +3,13 @@ export type ExpenseStatus = "pending" | "approved" | "rejected";
 export type PaymentMethod = "card" | "cash" | "bank_transfer" | "mobile_money" | "other";
 export type AccountingStandard = "SYSCOHADA" | "PCG";
 export type SupportedCurrency = "XOF" | "EUR" | "USD";
+export type SourceChannel = "manual_upload" | "batch_upload" | "webhook" | "sms_text" | "seed";
+
+export interface PolicyFlag {
+  code: string;
+  severity: "warning" | "blocking";
+  message: string;
+}
 
 export interface HealthResponse {
   status: "ok" | "degraded";
@@ -86,6 +93,13 @@ export interface ExpenseRecord {
   extraction_mode: ExtractionMode;
   created_at: string;
   line_items: ExpenseLineItem[];
+  source_channel: SourceChannel;
+  duplicate_of_id: number | null;
+  duplicate_confidence: number | null;
+  duplicate_reason: string | null;
+  policy_flags: PolicyFlag[];
+  override_reason: string | null;
+  raw_payload: string | null;
 }
 
 export interface AccountDefinition {
@@ -113,6 +127,59 @@ export interface AccountingRule {
   cost_center: string | null;
   priority: number;
   is_active: boolean;
+}
+
+export interface SpendPolicy {
+  id: number;
+  name: string;
+  category: string | null;
+  max_amount: number | null;
+  currency: string;
+  require_receipt: boolean;
+  flag_weekend: boolean;
+  block_on_violation: boolean;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface IngestionApiKey {
+  id: number;
+  name: string;
+  key_prefix: string;
+  is_active: boolean;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface IngestionKeyCreated extends IngestionApiKey {
+  api_key: string;
+}
+
+export interface BatchFileResult {
+  filename: string;
+  outcome: "created" | "duplicate_flagged" | "rejected";
+  expense_id: number | null;
+  merchant: string | null;
+  amount_ttc: number | null;
+  currency: string | null;
+  duplicate_of_id: number | null;
+  duplicate_confidence: number | null;
+  flags: PolicyFlag[];
+  reason: string | null;
+}
+
+export interface BatchExtractResponse {
+  total: number;
+  created: number;
+  duplicate_flagged: number;
+  rejected: number;
+  results: BatchFileResult[];
+}
+
+export interface IngestResult {
+  expense: ExpenseRecord;
+  parsed_by: "deterministic" | "ai" | "extraction";
+  detected_provider: string;
 }
 
 export interface ExpenseFilters {
