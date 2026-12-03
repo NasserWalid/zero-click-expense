@@ -3,7 +3,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def get_default_currency() -> str:
@@ -33,6 +33,20 @@ class PaymentMethod(str, Enum):
 class AccountingStandard(str, Enum):
     SYSCOHADA = "SYSCOHADA"
     PCG = "PCG"
+
+
+class SourceChannel(str, Enum):
+    manual_upload = "manual_upload"
+    batch_upload = "batch_upload"
+    webhook = "webhook"
+    sms_text = "sms_text"
+    seed = "seed"
+
+
+class PolicyFlag(BaseModel):
+    code: str
+    severity: Literal["warning", "blocking"]
+    message: str
 
 
 class ExpenseLineItemIn(BaseModel):
@@ -122,6 +136,10 @@ class ExpenseCreate(BaseModel):
     extraction_mode: ExtractionMode = ExtractionMode.demo
     status: ExpenseStatus = ExpenseStatus.pending
     line_items: List[ExpenseLineItemIn] = Field(default_factory=list)
+    source_channel: SourceChannel = SourceChannel.manual_upload
+    raw_payload: Optional[str] = None
+    override_policy_blocks: bool = False
+    override_reason: Optional[str] = None
 
     @model_validator(mode="after")
     def sync_amounts(self) -> "ExpenseCreate":
@@ -161,6 +179,8 @@ class ExpenseUpdate(BaseModel):
     status: Optional[ExpenseStatus] = None
     extraction_mode: Optional[ExtractionMode] = None
     line_items: Optional[List[ExpenseLineItemIn]] = None
+    override_policy_blocks: bool = False
+    override_reason: Optional[str] = None
 
 
 class ExpenseRead(BaseModel):
@@ -197,6 +217,128 @@ class ExpenseRead(BaseModel):
     extraction_mode: ExtractionMode
     created_at: datetime
     line_items: List[ExpenseLineItemRead] = Field(default_factory=list)
+    source_channel: SourceChannel = SourceChannel.manual_upload
+    duplicate_of_id: Optional[int] = None
+    duplicate_confidence: Optional[float] = None
+    duplicate_reason: Optional[str] = None
+    policy_flags: List[PolicyFlag] = Field(default_factory=list)
+    override_reason: Optional[str] = None
+    raw_payload: Optional[str] = None
+
+    @field_validator("policy_flags", mode="before")
+    @classmethod
+    def _none_flags_to_empty(cls, value):
+        return value or []
+
+    @field_validator("source_channel", mode="before")
+    @classmethod
+    def _none_channel_to_default(cls, value):
+        return value or "manual_upload"
+
+
+class SpendPolicyCreate(BaseModel):
+    name: str = Field(min_length=1)
+    category: Optional[str] = None
+    max_amount: Optional[float] = Field(default=None, ge=0)
+    currency: str = Field(default="XOF", min_length=3, max_length=3)
+    require_receipt: bool = False
+    flag_weekend: bool = False
+    block_on_violation: bool = False
+    is_active: bool = True
+
+
+class SpendPolicyUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1)
+    category: Optional[str] = None
+    max_amount: Optional[float] = Field(default=None, ge=0)
+    currency: Optional[str] = Field(default=None, min_length=3, max_length=3)
+    require_receipt: Optional[bool] = None
+    flag_weekend: Optional[bool] = None
+    block_on_violation: Optional[bool] = None
+    is_active: Optional[bool] = None
+
+
+class SpendPolicyRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    category: Optional[str] = None
+    max_amount: Optional[float] = None
+    currency: str
+    require_receipt: bool
+    flag_weekend: bool
+    block_on_violation: bool
+    is_active: bool
+    created_at: datetime
+
+
+class IngestionKeyCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class IngestionKeyRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    key_prefix: str
+    is_active: bool
+    last_used_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class IngestionKeyCreated(IngestionKeyRead):
+    api_key: str
+
+
+class BatchFileResult(BaseModel):
+    filename: str
+    outcome: Literal["created", "duplicate_flagged", "rejected"]
+    expense_id: Optional[int] = None
+    merchant: Optional[str] = None
+    amount_ttc: Optional[float] = None
+    currency: Optional[str] = None
+    duplicate_of_id: Optional[int] = None
+    duplicate_confidence: Optional[float] = None
+    flags: List[PolicyFlag] = Field(default_factory=list)
+    reason: Optional[str] = None
+
+
+class BatchExtractResponse(BaseModel):
+    total: int
+    created: int
+    duplicate_flagged: int
+    rejected: int
+    results: List[BatchFileResult]
+
+
+class IngestTextRequest(BaseModel):
+    text: str = Field(min_length=5, max_length=4000)
+    accounting_standard: Optional[AccountingStandard] = None
+
+
+class WebhookAttachment(BaseModel):
+    filename: str = Field(default="attachment", max_length=200)
+    content_type: str
+    content_base64: str
+
+
+class IngestWebhookRequest(BaseModel):
+    subject: Optional[str] = None
+    sender: Optional[str] = Field(default=None, alias="from")
+    text: Optional[str] = Field(default=None, max_length=8000)
+    body: Optional[str] = Field(default=None, max_length=8000)
+    attachment: Optional[WebhookAttachment] = None
+    accounting_standard: Optional[AccountingStandard] = None
+
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+
+class IngestResult(BaseModel):
+    expense: ExpenseRead
+    parsed_by: Literal["deterministic", "ai", "extraction"]
+    detected_provider: str
 
 
 class AccountingRuleCreate(BaseModel):

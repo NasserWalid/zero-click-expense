@@ -9,6 +9,8 @@ from core.database import get_db
 from models.domain import Expense, ExpenseLineItem, User, Vehicle
 from schemas.api_schemas import (
     AccountingStandard,
+    BatchExtractResponse,
+    BatchFileResult,
     ExpenseCreate,
     ExpenseRead,
     ExpenseStatus,
@@ -27,9 +29,37 @@ from services.ai_extractor import (
     MAX_UPLOAD_SIZE_BYTES,
     ReceiptAIParser,
 )
+from services.ingestion import (
+    ReceiptValidationError,
+    persist_extraction,
+    validate_receipt_bytes,
+)
+from services.policy_engine import PolicyEvaluation, apply_policy_evaluation, blocking_detail
 from services.storage import get_receipt_storage
+from sqlalchemy.exc import SQLAlchemyError
 
 router = APIRouter(prefix="/api/v1/expenses", tags=["expenses"])
+
+MAX_BATCH_FILES = 20
+
+
+def _enforce_blocking(
+    db: Session,
+    expense: Expense,
+    evaluation: PolicyEvaluation,
+    *,
+    wants_approval: bool,
+    override: bool,
+    reason: Optional[str],
+) -> None:
+    """Raise HTTP 409 when approving with blocking flags and no valid override."""
+    if not wants_approval or not evaluation.blocking_flags:
+        return
+    if override and reason and reason.strip():
+        expense.override_reason = reason.strip()
+        return
+    db.rollback()
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=blocking_detail(evaluation))
 
 
 @router.post("/extract", response_model=ExtractionResponse)
@@ -76,6 +106,78 @@ async def extract_expense(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"AI extraction provider error: {exc}",
         ) from exc
+
+
+@router.post("/batch-extract", response_model=BatchExtractResponse)
+async def batch_extract(
+    receipts: List[UploadFile] = File(...),
+    accounting_standard: Optional[AccountingStandard] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Extract, store, persist and policy-check up to 20 receipts. Files are isolated from each other."""
+    if not receipts:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No files provided.")
+    if len(receipts) > MAX_BATCH_FILES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"A batch accepts at most {MAX_BATCH_FILES} files (received {len(receipts)}).",
+        )
+
+    storage = get_receipt_storage()
+    parser = ReceiptAIParser()
+    results: List[BatchFileResult] = []
+
+    for upload in receipts:
+        filename = upload.filename or "receipt"
+        try:
+            data = await upload.read(MAX_UPLOAD_SIZE_BYTES + 1)
+            mime_type = validate_receipt_bytes(upload.content_type, data)
+        except ReceiptValidationError as exc:
+            results.append(BatchFileResult(filename=filename, outcome="rejected", reason=exc.message))
+            continue
+
+        stored = storage.save(data, mime_type)
+        try:
+            extraction = await parser.extract_data_from_image(
+                data,
+                stored=stored,
+                content_type=mime_type,
+                filename=filename,
+                accounting_standard=accounting_standard.value if accounting_standard else None,
+                db=db,
+            )
+            expense = persist_extraction(
+                db, extraction, file_name=filename, source_channel="batch_upload"
+            )
+        except (httpx.HTTPError, ValueError, SQLAlchemyError) as exc:
+            db.rollback()
+            storage.delete(stored.storage_key)
+            results.append(
+                BatchFileResult(filename=filename, outcome="rejected", reason=f"Extraction failed: {exc}")
+            )
+            continue
+
+        results.append(
+            BatchFileResult(
+                filename=filename,
+                outcome="duplicate_flagged" if expense.duplicate_of_id is not None else "created",
+                expense_id=expense.id,
+                merchant=expense.merchant,
+                amount_ttc=expense.amount_ttc,
+                currency=expense.currency,
+                duplicate_of_id=expense.duplicate_of_id,
+                duplicate_confidence=expense.duplicate_confidence,
+                flags=expense.policy_flags or [],
+            )
+        )
+
+    return BatchExtractResponse(
+        total=len(results),
+        created=sum(1 for r in results if r.outcome == "created"),
+        duplicate_flagged=sum(1 for r in results if r.outcome == "duplicate_flagged"),
+        rejected=sum(1 for r in results if r.outcome == "rejected"),
+        results=results,
+    )
 
 
 @router.post(
@@ -165,6 +267,8 @@ def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)):
         file_sha256=payload.file_sha256,
         status=payload.status.value,
         extraction_mode=payload.extraction_mode.value,
+        source_channel=payload.source_channel.value,
+        raw_payload=payload.raw_payload,
         line_items=[
             ExpenseLineItem(
                 description=item.description.strip(),
@@ -181,6 +285,16 @@ def create_expense(payload: ExpenseCreate, db: Session = Depends(get_db)):
         ],
     )
     db.add(expense)
+    db.flush()
+    evaluation = apply_policy_evaluation(db, expense)
+    _enforce_blocking(
+        db,
+        expense,
+        evaluation,
+        wants_approval=payload.status == ExpenseStatus.approved,
+        override=payload.override_policy_blocks,
+        reason=payload.override_reason,
+    )
     db.commit()
     db.refresh(expense)
     return expense
@@ -373,6 +487,17 @@ def update_expense(
                     account_code=(item.account_code.strip() if item.account_code else expense.account_code),
                 )
             )
+
+    db.flush()
+    evaluation = apply_policy_evaluation(db, expense)
+    _enforce_blocking(
+        db,
+        expense,
+        evaluation,
+        wants_approval=updates.get("status") == ExpenseStatus.approved,
+        override=payload.override_policy_blocks,
+        reason=payload.override_reason,
+    )
 
     db.commit()
     db.refresh(expense)

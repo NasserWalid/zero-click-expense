@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./data/expenses.db")
@@ -35,9 +35,49 @@ event.listen(engine, "connect", configure_sqlite)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
+SPRINT2_EXPENSE_COLUMNS: dict[str, str] = {
+    "source_channel": "VARCHAR DEFAULT 'manual_upload'",
+    "duplicate_of_id": "INTEGER REFERENCES expenses(id) ON DELETE SET NULL",
+    "duplicate_confidence": "FLOAT",
+    "duplicate_reason": "VARCHAR",
+    "policy_flags": "JSON",
+    "override_reason": "TEXT",
+    "raw_payload": "TEXT",
+}
+
+
+def ensure_schema_columns(bind_engine=None) -> list[str]:
+    """Idempotently add Sprint 2 columns to an existing SQLite `expenses` table.
+
+    `Base.metadata.create_all` creates missing tables but never alters existing ones,
+    so databases created by Sprint 1 need these `ALTER TABLE` statements.
+    Returns the list of columns that were added.
+    """
+    target = bind_engine or engine
+    inspector = inspect(target)
+    if "expenses" not in inspector.get_table_names():
+        return []
+    existing = {col["name"] for col in inspector.get_columns("expenses")}
+    added: list[str] = []
+    with target.begin() as conn:
+        for column_name, ddl in SPRINT2_EXPENSE_COLUMNS.items():
+            if column_name not in existing:
+                conn.execute(text(f"ALTER TABLE expenses ADD COLUMN {column_name} {ddl}"))
+                added.append(column_name)
+    return added
+
+
 def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> None:
-    """Seed baseline user, vehicle, accounting rules, and optional demo expenses on an empty DB."""
-    from models.domain import AccountingRule, Expense, ExpenseLineItem, User, Vehicle
+    """Seed baseline user, vehicle, accounting rules, spend policies and optional demo expenses."""
+    from models.domain import (
+        AccountingRule,
+        Expense,
+        ExpenseLineItem,
+        SpendPolicy,
+        User,
+        Vehicle,
+    )
+    from services.policy_engine import apply_policy_evaluation
 
     user = db.query(User).first()
     if user is None:
@@ -127,6 +167,43 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
             ),
         ]
         db.add_all(default_rules)
+
+    if db.query(SpendPolicy).first() is None:
+        db.add_all(
+            [
+                SpendPolicy(
+                    name="Fuel purchase cap",
+                    category="fuel",
+                    max_amount=100000.0,
+                    currency="XOF",
+                    require_receipt=False,
+                    flag_weekend=False,
+                    block_on_violation=True,
+                    is_active=True,
+                ),
+                SpendPolicy(
+                    name="Receipt required above 25,000 XOF",
+                    category=None,
+                    max_amount=25000.0,
+                    currency="XOF",
+                    require_receipt=True,
+                    flag_weekend=False,
+                    block_on_violation=False,
+                    is_active=True,
+                ),
+                SpendPolicy(
+                    name="Weekend spend alert",
+                    category=None,
+                    max_amount=None,
+                    currency="XOF",
+                    require_receipt=False,
+                    flag_weekend=True,
+                    block_on_violation=False,
+                    is_active=True,
+                ),
+            ]
+        )
+        db.flush()
 
     if seed_demo_expenses and db.query(Expense).first() is None:
         now = datetime.now(timezone.utc)
@@ -280,7 +357,12 @@ def seed_default_records(db: Session, *, seed_demo_expenses: bool = True) -> Non
                 ],
             ),
         ]
+        for demo in demo_expenses:
+            demo.source_channel = "seed"
         db.add_all(demo_expenses)
+        db.flush()
+        for demo in demo_expenses:
+            apply_policy_evaluation(db, demo)
 
     db.commit()
 

@@ -9,20 +9,27 @@
 
 ```mermaid
 flowchart LR
-  UI["Next.js 16 SaaS UI\n(/inbox · /expenses · /rules)"] -->|"REST JSON & Multipart"| API["FastAPI Modular API\n(routers/expenses · rules · receipts)"]
+  UI["Next.js 16 SaaS UI\n(/inbox · /expenses · /policies · /rules · /integrations)"] -->|"REST JSON, Batch & SMS"| API["FastAPI Modular API\n(expenses · rules · policies · ingest · integrations · receipts)"]
+  EXT["Zero-Click Channels\n(n8n · Zapier · Wave/OM SMS)"] -->|"X-API-Key Webhook / Text"| API
   API -->|"Persist & SHA-256"| STORE["ReceiptStorage\n(LocalReceiptStorage / S3-ready)"]
-  API -->|"Extract Receipt"| AI["Multi-Provider AI Parser\n(Anthropic · OpenAI · Demo Fallback)"]
-  API -->|"Impute & Verify VAT"| ACCT["Accounting Engine\n(SYSCOHADA / PCG + Custom Rules)"]
-  API -->|"SQLAlchemy 2 ORM"| DB["SQLite (WAL Mode)\nExpense · LineItem · AccountingRule"]
+  API -->|"Extract Receipt / Text"| AI["AI & Text Parser\n(Anthropic · OpenAI · Regex · Demo)"]
+  API -->|"Impute & Policy Guard"| ACCT["Accounting & Policy Engine\n(SYSCOHADA/PCG · Anti-Duplicate · 409 Override)"]
+  API -->|"SQLAlchemy 2 ORM"| DB["SQLite (WAL Mode)\nExpense · LineItem · Rule · SpendPolicy · ApiKey"]
 ```
 
 ## Core Capabilities
 
-- **Split-Screen Review Inbox (`/inbox`)**: Inspect stored receipt images (Zoom +/-, Reset, Rotate) or PDFs side-by-side with an editable accounting form, per-field confidence highlights (`< 80%`), live HT/VAT/TTC balance checks, editable line items, and keyboard triage shortcuts (`A` approve, `R` reject, `J`/`K` next/previous).
-- **Persistent Receipt Storage (`services/storage.py`)**: Files uploaded via `/api/v1/expenses/extract` are hashed (SHA-256), stored under sanitized `<uuid>.<ext>` keys inside `STORAGE_DIR`, and served safely via `GET /api/v1/receipts/{storage_key}` with path traversal protection.
-- **SYSCOHADA & PCG Accounting Engine (`services/accounting.py`)**: Built-in charts of accounts for `SYSCOHADA` (`605300`, `625100`, `628100`, `604700`, `636000`, `445200`, …) and `PCG` (`606100`, `625100`, `626000`, `606400`, `625600`, `445660`, …), custom priority-ordered merchant rules (`/rules`), and automatic `tax_mismatch_flag` detection (`|HT + VAT - TTC| > 0.02`).
-- **Multi-Currency Expense Ledger (`/expenses`)**: Filter by status, category, standard (`SYSCOHADA`/`PCG`), or search query (merchant, invoice number, account code) with dynamic HT, VAT, and TTC totals across `XOF`, `EUR`, and `USD`.
-- **Multi-Provider AI Extraction with Explicit Demo Mode**: Uses live vision APIs when `AI_PROVIDER=anthropic` or `openai` is configured with an API key; otherwise transparently runs in realistic `demo` mode with an in-app notice and varied scenarios.
+- **Split-Screen Review Inbox (`/inbox`)**: Inspect stored receipt images (Zoom +/-, Reset, Rotate) or PDFs side-by-side (clean PDF preview card on mobile), batch-upload up to 20 receipts at once, resolve **Duplicates & Policy Checks** (with inline override reason for blocking flags), verify HT/VAT/TTC math, edit line items, and triage with keyboard shortcuts (`A` approve/override, `R` reject, `J`/`K` next/previous).
+- **Zero-Click Ingestion Channels (`/integrations`)**:
+  - **Batch Dropzone** (`POST /api/v1/expenses/batch-extract`) processing up to 20 files with per-file isolation (`created`, `duplicate_flagged`, `rejected`).
+  - **SMS & Mobile Money Parser** (`POST /api/v1/ingest/text`) with deterministic regex parsing (Wave XOF, Orange Money XOF, card/bank SMS in EUR/USD/XOF) and live AI fallback.
+  - **Authenticated Webhook** (`POST /api/v1/ingest/webhook`) protected by hashed `X-API-Key` credentials (or `INGESTION_API_KEY`) accepting email/n8n/Zapier JSON payloads with optional base64 attachments.
+- **Anti-Duplicate & Spend Policy Engine (`/policies`)**:
+  - Exact duplicate detection via `file_sha256` (`blocking`) and fuzzy duplicate detection by normalized merchant, ±1%/±0.50 amount tolerance, and ±48h date window (`warning`).
+  - Configurable `SpendPolicy` rules (category caps, mandatory receipt thresholds, weekend spend alerts) enforcing HTTP `409 Conflict` on blocked approvals unless an explicit `override_policy_blocks=true` and `override_reason` are recorded.
+- **Persistent Receipt Storage (`services/storage.py`)**: Files are hashed (SHA-256), stored under sanitized `<uuid>.<ext>` keys inside `STORAGE_DIR`, and served safely via `GET /api/v1/receipts/{storage_key}` with path traversal protection.
+- **SYSCOHADA & PCG Accounting Engine (`services/accounting.py`)**: Built-in charts of accounts for `SYSCOHADA` and `PCG`, custom priority-ordered merchant rules (`/rules`), and automatic `tax_mismatch_flag` detection (`|HT + VAT - TTC| > 0.02`).
+- **Multi-Currency Expense Ledger (`/expenses`)**: Filter by status, category, standard (`SYSCOHADA`/`PCG`), or search query with dynamic HT, VAT, and TTC totals across `XOF`, `EUR`, and `USD`.
 
 ## Tech Stack
 
@@ -118,6 +125,11 @@ npm run dev
 | `DELETE` | `/api/v1/expenses/{id}` | Delete expense (cascades line items) |
 | `GET` | `/api/v1/accounting/standards` | Retrieve built-in `SYSCOHADA` and `PCG` charts of accounts |
 | `GET/POST/PATCH/DELETE` | `/api/v1/accounting-rules` | Manage custom priority-ordered imputation rules |
+| `GET/POST/PATCH/DELETE` | `/api/v1/policies` | Manage spend policies (caps, receipt thresholds, weekend alerts, blocking rules) |
+| `POST` | `/api/v1/expenses/batch-extract` | Batch-upload up to 20 receipts with per-file duplicate & policy evaluation |
+| `POST` | `/api/v1/ingest/text` | Parse Wave, Orange Money, bank SMS, or email text into a persisted expense |
+| `POST` | `/api/v1/ingest/webhook` | `X-API-Key`-authenticated webhook for n8n/Zapier/email forwarders (text or base64 attachment) |
+| `GET/POST/DELETE` | `/api/v1/integrations/keys` | Generate (plaintext shown once), list, and revoke webhook `X-API-Key` credentials |
 
 ## Testing & Verification
 

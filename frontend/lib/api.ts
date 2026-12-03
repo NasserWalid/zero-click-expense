@@ -2,13 +2,20 @@ import type {
   AccountingRule,
   AccountingStandard,
   AccountingStandardsResponse,
+  BatchExtractResponse,
   ExpenseFilters,
   ExpenseLineItem,
   ExpenseRecord,
   ExpenseStatus,
   ExtractionResult,
   HealthResponse,
+  IngestionApiKey,
+  IngestionKeyCreated,
+  IngestResult,
   PaymentMethod,
+  PolicyFlag,
+  SourceChannel,
+  SpendPolicy,
 } from "./types";
 
 export const API_BASE = (
@@ -17,6 +24,7 @@ export const API_BASE = (
 
 export const LOW_CONFIDENCE_THRESHOLD = 0.8;
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const MAX_BATCH_FILES = 20;
 export const ALLOWED_MIME_TYPES = new Set([
   "image/jpeg",
   "image/png",
@@ -44,6 +52,18 @@ export const PAYMENT_METHOD_OPTIONS: { value: PaymentMethod; label: string }[] =
 ];
 
 export const CURRENCY_OPTIONS = ["XOF", "EUR", "USD"] as const;
+
+export const SOURCE_CHANNEL_LABELS: Record<SourceChannel, string> = {
+  manual_upload: "Manual",
+  batch_upload: "Batch",
+  sms_text: "SMS / Mobile Money",
+  webhook: "Webhook",
+  seed: "Seed",
+};
+
+export function sourceChannelLabel(channel?: SourceChannel): string {
+  return channel ? SOURCE_CHANNEL_LABELS[channel] ?? channel : "Manual";
+}
 
 export function categoryLabel(category: string): string {
   const found = CATEGORY_OPTIONS.find((c) => c.value === category.toLowerCase());
@@ -84,10 +104,22 @@ export function formatDateTime(iso: string): string {
   }).format(parsed);
 }
 
+export class PolicyBlockError extends Error {
+  blockingFlags: PolicyFlag[];
+  constructor(message: string, blockingFlags: PolicyFlag[]) {
+    super(message);
+    this.name = "PolicyBlockError";
+    this.blockingFlags = blockingFlags;
+  }
+}
+
 async function parseError(res: Response, fallback: string): Promise<string> {
   const body = await res.json().catch(() => null);
   if (body && typeof body.detail === "string") {
     return body.detail;
+  }
+  if (body && typeof body.detail === "object" && body.detail && typeof body.detail.message === "string") {
+    return body.detail.message;
   }
   return `${fallback} (HTTP ${res.status})`;
 }
@@ -136,6 +168,25 @@ export async function extractReceipt(
   return res.json();
 }
 
+export async function batchExtractReceipts(
+  files: File[],
+  standard?: AccountingStandard
+): Promise<BatchExtractResponse> {
+  const formData = new FormData();
+  for (const file of files) {
+    formData.append("receipts", file);
+  }
+  const qs = standard ? `?accounting_standard=${encodeURIComponent(standard)}` : "";
+  const res = await fetch(`${API_BASE}/api/v1/expenses/batch-extract${qs}`, {
+    method: "POST",
+    body: formData,
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Batch extraction failed"));
+  }
+  return res.json();
+}
+
 export interface CreateExpensePayload {
   merchant: string;
   invoice_number?: string | null;
@@ -161,7 +212,10 @@ export interface CreateExpensePayload {
   file_sha256?: string | null;
   extraction_mode?: "demo" | "live";
   status?: ExpenseStatus;
+  source_channel?: SourceChannel;
   line_items?: ExpenseLineItem[];
+  override_policy_blocks?: boolean;
+  override_reason?: string | null;
 }
 
 export async function createExpense(payload: CreateExpensePayload): Promise<ExpenseRecord> {
@@ -187,6 +241,16 @@ export async function updateExpense(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+  if (res.status === 409) {
+    const body = await res.json().catch(() => null);
+    const detail = body?.detail;
+    const message =
+      typeof detail?.message === "string"
+        ? detail.message
+        : "Approval blocked by active spend policy.";
+    const flags: PolicyFlag[] = Array.isArray(detail?.blocking_flags) ? detail.blocking_flags : [];
+    throw new PolicyBlockError(message, flags);
+  }
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to update expense"));
   }
@@ -259,4 +323,116 @@ export async function deleteAccountingRule(id: number): Promise<void> {
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to delete rule"));
   }
+}
+
+// --- Spend Policies ---
+
+export type SpendPolicyPayload = Omit<SpendPolicy, "id" | "created_at">;
+
+export async function fetchPolicies(): Promise<SpendPolicy[]> {
+  const res = await fetch(`${API_BASE}/api/v1/policies`, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to load spend policies"));
+  }
+  return res.json();
+}
+
+export async function createPolicy(payload: SpendPolicyPayload): Promise<SpendPolicy> {
+  const res = await fetch(`${API_BASE}/api/v1/policies`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to create spend policy"));
+  }
+  return res.json();
+}
+
+export async function updatePolicy(
+  id: number,
+  payload: Partial<SpendPolicyPayload>
+): Promise<SpendPolicy> {
+  const res = await fetch(`${API_BASE}/api/v1/policies/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to update spend policy"));
+  }
+  return res.json();
+}
+
+export async function deletePolicy(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/v1/policies/${id}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to delete spend policy"));
+  }
+}
+
+// --- Integrations & Zero-Click Ingestion ---
+
+export async function fetchIntegrationKeys(): Promise<IngestionApiKey[]> {
+  const res = await fetch(`${API_BASE}/api/v1/integrations/keys`, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to load API keys"));
+  }
+  return res.json();
+}
+
+export async function createIntegrationKey(name: string): Promise<IngestionKeyCreated> {
+  const res = await fetch(`${API_BASE}/api/v1/integrations/keys`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to create API key"));
+  }
+  return res.json();
+}
+
+export async function deleteIntegrationKey(id: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/v1/integrations/keys/${id}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to revoke API key"));
+  }
+}
+
+export async function ingestText(
+  text: string,
+  accounting_standard?: AccountingStandard
+): Promise<IngestResult> {
+  const res = await fetch(`${API_BASE}/api/v1/ingest/text`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, accounting_standard }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to ingest message"));
+  }
+  return res.json();
+}
+
+export async function ingestWebhook(
+  apiKey: string,
+  payload: Record<string, unknown>
+): Promise<IngestResult> {
+  const res = await fetch(`${API_BASE}/api/v1/ingest/webhook`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-API-Key": apiKey,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Webhook ingestion failed"));
+  }
+  return res.json();
 }

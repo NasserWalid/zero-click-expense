@@ -86,6 +86,20 @@ class Expense(Base):
         index=True,
     )
 
+    # Sprint 2: ingestion channel, duplicate detection and spend policy outcome
+    source_channel = mapped_column(String, nullable=False, default="manual_upload", index=True)
+    duplicate_of_id = mapped_column(
+        Integer,
+        ForeignKey("expenses.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    duplicate_confidence = mapped_column(Float, nullable=True)
+    duplicate_reason = mapped_column(String, nullable=True)
+    policy_flags = mapped_column(JSON, nullable=False, default=list)
+    override_reason = mapped_column(Text, nullable=True)
+    raw_payload = mapped_column(Text, nullable=True)
+
     user = relationship("User", back_populates="expenses")
     vehicle = relationship("Vehicle", back_populates="expenses")
     line_items = relationship(
@@ -114,6 +128,41 @@ class ExpenseLineItem(Base):
     account_code = mapped_column(String, nullable=True)
 
     expense = relationship("Expense", back_populates="line_items")
+
+
+class SpendPolicy(Base):
+    __tablename__ = "spend_policies"
+
+    id = mapped_column(Integer, primary_key=True, index=True)
+    name = mapped_column(String, nullable=False)
+    category = mapped_column(String, nullable=True)
+    max_amount = mapped_column(Numeric(12, 2, asdecimal=False), nullable=True)
+    currency = mapped_column(String(3), nullable=False, default="XOF")
+    require_receipt = mapped_column(Boolean, nullable=False, default=False)
+    flag_weekend = mapped_column(Boolean, nullable=False, default=False)
+    block_on_violation = mapped_column(Boolean, nullable=False, default=False)
+    is_active = mapped_column(Boolean, nullable=False, default=True, index=True)
+    created_at = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class IngestionApiKey(Base):
+    __tablename__ = "ingestion_api_keys"
+
+    id = mapped_column(Integer, primary_key=True, index=True)
+    name = mapped_column(String, nullable=False)
+    key_prefix = mapped_column(String(16), nullable=False)
+    key_hash = mapped_column(String(64), nullable=False, unique=True, index=True)
+    is_active = mapped_column(Boolean, nullable=False, default=True, index=True)
+    last_used_at = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
 
 
 class AccountingRule(Base):
