@@ -10,6 +10,7 @@ from services.accounting import (
     resolve_imputation,
 )
 from services.ai_extractor import ALLOWED_MIME_TYPES, MAX_UPLOAD_SIZE_BYTES
+from services.audit import record_audit, serialize_expense
 from services.policy_engine import apply_policy_evaluation
 
 MAX_RAW_PAYLOAD_CHARS = 4000
@@ -71,8 +72,12 @@ def persist_expense(
     raw_payload: Optional[str] = None,
     status: str = "pending",
     notes: Optional[str] = None,
+    user_id: Optional[int] = None,
+    actor: Optional[User] = None,
+    actor_email: Optional[str] = None,
+    actor_role: Optional[str] = None,
 ) -> Expense:
-    """Create, impute, policy-check and commit a new expense. Never blocks on policy flags."""
+    """Create, impute, policy-check, audit and commit a new expense. Never blocks on policy flags."""
     standard = accounting_standard or get_default_accounting_standard()
     imputation = resolve_imputation(
         merchant=merchant, category=category, standard=standard, db=db
@@ -84,11 +89,14 @@ def persist_expense(
         tax_amount=tax_amount,
     )
 
-    default_user = db.query(User).order_by(User.id).first()
+    resolved_user_id = user_id
+    if resolved_user_id is None:
+        default_user = db.query(User).order_by(User.id).first()
+        resolved_user_id = default_user.id if default_user else None
     default_vehicle = db.query(Vehicle).order_by(Vehicle.id).first()
 
     expense = Expense(
-        user_id=default_user.id if default_user else None,
+        user_id=resolved_user_id,
         vehicle_id=default_vehicle.id if default_vehicle else None,
         merchant=merchant.strip() or "Unknown Merchant",
         invoice_number=invoice_number,
@@ -136,6 +144,17 @@ def persist_expense(
     db.add(expense)
     db.flush()
     apply_policy_evaluation(db, expense)
+    record_audit(
+        db,
+        action="expense.created",
+        entity_type="expense",
+        entity_id=expense.id,
+        actor=actor,
+        actor_email=actor_email,
+        actor_role=actor_role,
+        after_state=serialize_expense(expense),
+        metadata={"source_channel": source_channel},
+    )
     db.commit()
     db.refresh(expense)
     return expense
@@ -148,6 +167,10 @@ def persist_extraction(
     file_name: Optional[str],
     source_channel: str,
     raw_payload: Optional[str] = None,
+    user_id: Optional[int] = None,
+    actor: Optional[User] = None,
+    actor_email: Optional[str] = None,
+    actor_role: Optional[str] = None,
 ) -> Expense:
     return persist_expense(
         db,
@@ -173,4 +196,8 @@ def persist_extraction(
         file_name=file_name,
         file_sha256=extraction.file_sha256,
         raw_payload=raw_payload,
+        user_id=user_id,
+        actor=actor,
+        actor_email=actor_email,
+        actor_role=actor_role,
     )

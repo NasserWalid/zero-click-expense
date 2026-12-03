@@ -43,6 +43,20 @@ class SourceChannel(str, Enum):
     seed = "seed"
 
 
+class UserRole(str, Enum):
+    employee = "employee"
+    manager = "manager"
+    accountant = "accountant"
+    admin = "admin"
+
+
+class ExportFormat(str, Enum):
+    odoo_csv = "odoo_csv"
+    fec = "fec"
+    excel = "excel"
+    pdf = "pdf"
+
+
 class PolicyFlag(BaseModel):
     code: str
     severity: Literal["warning", "blocking"]
@@ -403,3 +417,72 @@ class HealthResponse(BaseModel):
     ai_mode: ExtractionMode
     default_currency: str
     default_accounting_standard: AccountingStandard
+    auth_enabled: bool = True
+    auth_demo_shortcuts: bool = True
+
+
+class UserProfile(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: str
+    full_name: str
+    role: UserRole
+    is_active: bool
+    created_at: datetime
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=1)
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserProfile
+
+
+class AuditLogRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    actor_id: Optional[int] = None
+    actor_email: Optional[str] = None
+    actor_role: Optional[str] = None
+    action: str
+    entity_type: str
+    entity_id: Optional[str] = None
+    before_state: Optional[Dict[str, object]] = None
+    after_state: Optional[Dict[str, object]] = None
+    diff: Optional[Dict[str, object]] = None
+    metadata_json: Optional[Dict[str, object]] = None
+    created_at: datetime
+
+
+class AuditLogListResponse(BaseModel):
+    total: int
+    items: List[AuditLogRead]
+
+
+class ExportGenerateRequest(BaseModel):
+    format: ExportFormat
+    status: Optional[str] = Field(default="approved")
+    accounting_standard: Optional[AccountingStandard] = None
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+
+
+class ExportBatchRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    format: ExportFormat
+    accounting_standard: Optional[str] = None
+    status_filter: Optional[str] = None
+    row_count: int
+    total_ttc: float
+    currency_summary: Dict[str, float] = Field(default_factory=dict)
+    filename: str
+    generated_by_email: Optional[str] = None
+    created_at: datetime

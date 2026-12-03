@@ -4,6 +4,8 @@ export type PaymentMethod = "card" | "cash" | "bank_transfer" | "mobile_money" |
 export type AccountingStandard = "SYSCOHADA" | "PCG";
 export type SupportedCurrency = "XOF" | "EUR" | "USD";
 export type SourceChannel = "manual_upload" | "batch_upload" | "webhook" | "sms_text" | "seed";
+export type UserRole = "employee" | "manager" | "accountant" | "admin";
+export type ExportFormat = "odoo_csv" | "fec" | "excel" | "pdf";
 
 export interface PolicyFlag {
   code: string;
@@ -18,6 +20,56 @@ export interface HealthResponse {
   ai_mode: ExtractionMode;
   default_currency: string;
   default_accounting_standard: AccountingStandard;
+  auth_enabled: boolean;
+  auth_demo_shortcuts: boolean;
+}
+
+export interface UserProfile {
+  id: number;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface LoginResponse {
+  access_token: string;
+  token_type: string;
+  user: UserProfile;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  actor_id: number | null;
+  actor_email: string | null;
+  actor_role: string | null;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  before_state: Record<string, unknown> | null;
+  after_state: Record<string, unknown> | null;
+  diff: Record<string, { old: unknown; new: unknown }> | null;
+  metadata_json: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface AuditLogListResponse {
+  total: number;
+  items: AuditLogEntry[];
+}
+
+export interface ExportBatch {
+  id: number;
+  format: ExportFormat;
+  accounting_standard: string | null;
+  status_filter: string | null;
+  row_count: number;
+  total_ttc: number;
+  currency_summary: Record<string, number>;
+  filename: string;
+  generated_by_email: string | null;
+  created_at: string;
 }
 
 export interface ExpenseLineItem {

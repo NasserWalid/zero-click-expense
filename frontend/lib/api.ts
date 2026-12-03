@@ -2,20 +2,25 @@ import type {
   AccountingRule,
   AccountingStandard,
   AccountingStandardsResponse,
+  AuditLogListResponse,
   BatchExtractResponse,
   ExpenseFilters,
   ExpenseLineItem,
   ExpenseRecord,
   ExpenseStatus,
+  ExportBatch,
+  ExportFormat,
   ExtractionResult,
   HealthResponse,
   IngestionApiKey,
   IngestionKeyCreated,
   IngestResult,
+  LoginResponse,
   PaymentMethod,
   PolicyFlag,
   SourceChannel,
   SpendPolicy,
+  UserProfile,
 } from "./types";
 
 export const API_BASE = (
@@ -31,6 +36,37 @@ export const ALLOWED_MIME_TYPES = new Set([
   "image/webp",
   "application/pdf",
 ]);
+
+const TOKEN_STORAGE_KEY = "zce_access_token";
+const USER_STORAGE_KEY = "zce_user_profile";
+
+export function getStoredToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+}
+
+export function getStoredUser(): UserProfile | null {
+  if (typeof window === "undefined") return null;
+  const raw = window.localStorage.getItem(USER_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as UserProfile;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSession(token: string, user: UserProfile): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  window.localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
+}
+
+export function clearStoredSession(): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  window.localStorage.removeItem(USER_STORAGE_KEY);
+}
 
 export const CATEGORY_OPTIONS: { value: string; label: string }[] = [
   { value: "fuel", label: "Fuel & Energy" },
@@ -72,10 +108,14 @@ export function categoryLabel(category: string): string {
 
 export function resolveReceiptUrl(receiptUrl: string | null): string | null {
   if (!receiptUrl) return null;
-  if (receiptUrl.startsWith("http://") || receiptUrl.startsWith("https://")) {
-    return receiptUrl;
-  }
-  return `${API_BASE}${receiptUrl.startsWith("/") ? "" : "/"}${receiptUrl}`;
+  const full =
+    receiptUrl.startsWith("http://") || receiptUrl.startsWith("https://")
+      ? receiptUrl
+      : `${API_BASE}${receiptUrl.startsWith("/") ? "" : "/"}${receiptUrl}`;
+  const token = getStoredToken();
+  if (!token || full.includes("token=")) return full;
+  const sep = full.includes("?") ? "&" : "?";
+  return `${full}${sep}token=${encodeURIComponent(token)}`;
 }
 
 export function formatMoney(amount: number, currency = "XOF"): string {
@@ -113,15 +153,44 @@ export class PolicyBlockError extends Error {
   }
 }
 
+export class UnauthorizedError extends Error {
+  constructor(message = "Authentication required") {
+    super(message);
+    this.name = "UnauthorizedError";
+  }
+}
+
 async function parseError(res: Response, fallback: string): Promise<string> {
   const body = await res.json().catch(() => null);
   if (body && typeof body.detail === "string") {
     return body.detail;
   }
-  if (body && typeof body.detail === "object" && body.detail && typeof body.detail.message === "string") {
+  if (
+    body &&
+    typeof body.detail === "object" &&
+    body.detail &&
+    typeof body.detail.message === "string"
+  ) {
     return body.detail.message;
   }
   return `${fallback} (HTTP ${res.status})`;
+}
+
+async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  const token = getStoredToken();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(input, { ...init, headers });
+  if (res.status === 401) {
+    clearStoredSession();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("zce:unauthorized"));
+    }
+    throw new UnauthorizedError("Session expired or unauthorized.");
+  }
+  return res;
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
@@ -130,6 +199,33 @@ export async function fetchHealth(): Promise<HealthResponse> {
     throw new Error(await parseError(res, "API health check failed"));
   }
   return res.json();
+}
+
+// --- Authentication ---
+
+export async function login(email: string, password: string): Promise<LoginResponse> {
+  const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Sign in failed"));
+  }
+  const data: LoginResponse = await res.json();
+  setStoredSession(data.access_token, data.user);
+  return data;
+}
+
+export async function fetchMe(): Promise<UserProfile> {
+  const res = await authFetch(`${API_BASE}/api/v1/auth/me`, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to load user profile"));
+  }
+  const user: UserProfile = await res.json();
+  const token = getStoredToken();
+  if (token) setStoredSession(token, user);
+  return user;
 }
 
 export async function fetchExpenses(filters: ExpenseFilters = {}): Promise<ExpenseRecord[]> {
@@ -142,7 +238,7 @@ export async function fetchExpenses(filters: ExpenseFilters = {}): Promise<Expen
   if (filters.sort_dir) params.set("sort_dir", filters.sort_dir);
 
   const qs = params.toString();
-  const res = await fetch(`${API_BASE}/api/v1/expenses/${qs ? `?${qs}` : ""}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/expenses/${qs ? `?${qs}` : ""}`, {
     cache: "no-store",
   });
   if (!res.ok) {
@@ -158,7 +254,7 @@ export async function extractReceipt(
   const formData = new FormData();
   formData.append("receipt", file);
   const qs = standard ? `?accounting_standard=${encodeURIComponent(standard)}` : "";
-  const res = await fetch(`${API_BASE}/api/v1/expenses/extract${qs}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/expenses/extract${qs}`, {
     method: "POST",
     body: formData,
   });
@@ -177,7 +273,7 @@ export async function batchExtractReceipts(
     formData.append("receipts", file);
   }
   const qs = standard ? `?accounting_standard=${encodeURIComponent(standard)}` : "";
-  const res = await fetch(`${API_BASE}/api/v1/expenses/batch-extract${qs}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/expenses/batch-extract${qs}`, {
     method: "POST",
     body: formData,
   });
@@ -219,7 +315,7 @@ export interface CreateExpensePayload {
 }
 
 export async function createExpense(payload: CreateExpensePayload): Promise<ExpenseRecord> {
-  const res = await fetch(`${API_BASE}/api/v1/expenses/`, {
+  const res = await authFetch(`${API_BASE}/api/v1/expenses/`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -236,7 +332,7 @@ export async function updateExpense(
   id: number,
   payload: UpdateExpensePayload
 ): Promise<ExpenseRecord> {
-  const res = await fetch(`${API_BASE}/api/v1/expenses/${id}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/expenses/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -258,7 +354,7 @@ export async function updateExpense(
 }
 
 export async function deleteExpense(id: number): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/v1/expenses/${id}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/expenses/${id}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -267,7 +363,7 @@ export async function deleteExpense(id: number): Promise<void> {
 }
 
 export async function fetchAccountingStandards(): Promise<AccountingStandardsResponse> {
-  const res = await fetch(`${API_BASE}/api/v1/accounting/standards`, { cache: "no-store" });
+  const res = await authFetch(`${API_BASE}/api/v1/accounting/standards`, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to load accounting standards"));
   }
@@ -278,7 +374,7 @@ export async function fetchAccountingRules(
   standard?: AccountingStandard
 ): Promise<AccountingRule[]> {
   const qs = standard ? `?standard=${encodeURIComponent(standard)}` : "";
-  const res = await fetch(`${API_BASE}/api/v1/accounting-rules${qs}`, { cache: "no-store" });
+  const res = await authFetch(`${API_BASE}/api/v1/accounting-rules${qs}`, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to load accounting rules"));
   }
@@ -290,7 +386,7 @@ export type AccountingRulePayload = Omit<AccountingRule, "id">;
 export async function createAccountingRule(
   payload: AccountingRulePayload
 ): Promise<AccountingRule> {
-  const res = await fetch(`${API_BASE}/api/v1/accounting-rules`, {
+  const res = await authFetch(`${API_BASE}/api/v1/accounting-rules`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -305,7 +401,7 @@ export async function updateAccountingRule(
   id: number,
   payload: Partial<AccountingRulePayload>
 ): Promise<AccountingRule> {
-  const res = await fetch(`${API_BASE}/api/v1/accounting-rules/${id}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/accounting-rules/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -317,7 +413,7 @@ export async function updateAccountingRule(
 }
 
 export async function deleteAccountingRule(id: number): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/v1/accounting-rules/${id}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/accounting-rules/${id}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -330,7 +426,7 @@ export async function deleteAccountingRule(id: number): Promise<void> {
 export type SpendPolicyPayload = Omit<SpendPolicy, "id" | "created_at">;
 
 export async function fetchPolicies(): Promise<SpendPolicy[]> {
-  const res = await fetch(`${API_BASE}/api/v1/policies`, { cache: "no-store" });
+  const res = await authFetch(`${API_BASE}/api/v1/policies`, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to load spend policies"));
   }
@@ -338,7 +434,7 @@ export async function fetchPolicies(): Promise<SpendPolicy[]> {
 }
 
 export async function createPolicy(payload: SpendPolicyPayload): Promise<SpendPolicy> {
-  const res = await fetch(`${API_BASE}/api/v1/policies`, {
+  const res = await authFetch(`${API_BASE}/api/v1/policies`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -353,7 +449,7 @@ export async function updatePolicy(
   id: number,
   payload: Partial<SpendPolicyPayload>
 ): Promise<SpendPolicy> {
-  const res = await fetch(`${API_BASE}/api/v1/policies/${id}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/policies/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -365,7 +461,7 @@ export async function updatePolicy(
 }
 
 export async function deletePolicy(id: number): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/v1/policies/${id}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/policies/${id}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -376,7 +472,7 @@ export async function deletePolicy(id: number): Promise<void> {
 // --- Integrations & Zero-Click Ingestion ---
 
 export async function fetchIntegrationKeys(): Promise<IngestionApiKey[]> {
-  const res = await fetch(`${API_BASE}/api/v1/integrations/keys`, { cache: "no-store" });
+  const res = await authFetch(`${API_BASE}/api/v1/integrations/keys`, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(await parseError(res, "Failed to load API keys"));
   }
@@ -384,7 +480,7 @@ export async function fetchIntegrationKeys(): Promise<IngestionApiKey[]> {
 }
 
 export async function createIntegrationKey(name: string): Promise<IngestionKeyCreated> {
-  const res = await fetch(`${API_BASE}/api/v1/integrations/keys`, {
+  const res = await authFetch(`${API_BASE}/api/v1/integrations/keys`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name }),
@@ -396,7 +492,7 @@ export async function createIntegrationKey(name: string): Promise<IngestionKeyCr
 }
 
 export async function deleteIntegrationKey(id: number): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/v1/integrations/keys/${id}`, {
+  const res = await authFetch(`${API_BASE}/api/v1/integrations/keys/${id}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -408,7 +504,7 @@ export async function ingestText(
   text: string,
   accounting_standard?: AccountingStandard
 ): Promise<IngestResult> {
-  const res = await fetch(`${API_BASE}/api/v1/ingest/text`, {
+  const res = await authFetch(`${API_BASE}/api/v1/ingest/text`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text, accounting_standard }),
@@ -433,6 +529,71 @@ export async function ingestWebhook(
   });
   if (!res.ok) {
     throw new Error(await parseError(res, "Webhook ingestion failed"));
+  }
+  return res.json();
+}
+
+// --- Accounting & ERP Exports ---
+
+export interface ExportGeneratePayload {
+  format: ExportFormat;
+  status?: string;
+  accounting_standard?: AccountingStandard | null;
+  date_from?: string | null;
+  date_to?: string | null;
+}
+
+export async function generateExportFile(
+  payload: ExportGeneratePayload
+): Promise<{ blob: Blob; filename: string }> {
+  const res = await authFetch(`${API_BASE}/api/v1/exports/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to generate accounting export"));
+  }
+  const disposition = res.headers.get("content-disposition") || "";
+  const match = disposition.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : `export_${payload.format}`;
+  const blob = await res.blob();
+  return { blob, filename };
+}
+
+export async function fetchExportHistory(): Promise<ExportBatch[]> {
+  const res = await authFetch(`${API_BASE}/api/v1/exports/history`, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to load export history"));
+  }
+  return res.json();
+}
+
+// --- Immutable Audit Trail ---
+
+export interface AuditLogFilters {
+  entity_type?: string;
+  entity_id?: string;
+  action?: string;
+  actor_email?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function fetchAuditLogs(filters: AuditLogFilters = {}): Promise<AuditLogListResponse> {
+  const params = new URLSearchParams();
+  if (filters.entity_type) params.set("entity_type", filters.entity_type);
+  if (filters.entity_id) params.set("entity_id", filters.entity_id);
+  if (filters.action) params.set("action", filters.action);
+  if (filters.actor_email) params.set("actor_email", filters.actor_email);
+  if (filters.limit) params.set("limit", String(filters.limit));
+  if (filters.offset) params.set("offset", String(filters.offset));
+  const qs = params.toString();
+  const res = await authFetch(`${API_BASE}/api/v1/audit-logs${qs ? `?${qs}` : ""}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to load audit logs"));
   }
   return res.json();
 }

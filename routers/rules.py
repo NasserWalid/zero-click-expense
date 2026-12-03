@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from core.database import get_db
-from models.domain import AccountingRule
+from models.domain import AccountingRule, User
 from schemas.api_schemas import (
     AccountingRuleCreate,
     AccountingRuleRead,
@@ -14,11 +14,17 @@ from schemas.api_schemas import (
     AccountSchema,
 )
 from services.accounting import CHARTS_OF_ACCOUNTS, get_default_accounting_standard
+from services.audit import record_audit, serialize_rule
+from services.auth import get_current_user, require_roles
 
 router = APIRouter(tags=["accounting"])
 
 
-@router.get("/api/v1/accounting/standards", response_model=AccountingStandardsResponse)
+@router.get(
+    "/api/v1/accounting/standards",
+    response_model=AccountingStandardsResponse,
+    dependencies=[Depends(get_current_user)],
+)
 def list_accounting_standards():
     standards_payload = {
         std: [
@@ -39,7 +45,11 @@ def list_accounting_standards():
     )
 
 
-@router.get("/api/v1/accounting-rules", response_model=List[AccountingRuleRead])
+@router.get(
+    "/api/v1/accounting-rules",
+    response_model=List[AccountingRuleRead],
+    dependencies=[Depends(require_roles("accountant", "admin"))],
+)
 def list_accounting_rules(
     standard: Optional[AccountingStandard] = Query(default=None),
     active_only: bool = Query(default=False),
@@ -58,7 +68,11 @@ def list_accounting_rules(
     response_model=AccountingRuleRead,
     status_code=status.HTTP_201_CREATED,
 )
-def create_accounting_rule(payload: AccountingRuleCreate, db: Session = Depends(get_db)):
+def create_accounting_rule(
+    payload: AccountingRuleCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("accountant", "admin")),
+):
     rule = AccountingRule(
         name=payload.name.strip(),
         accounting_standard=payload.accounting_standard.value,
@@ -84,6 +98,15 @@ def create_accounting_rule(payload: AccountingRuleCreate, db: Session = Depends(
         is_active=payload.is_active,
     )
     db.add(rule)
+    db.flush()
+    record_audit(
+        db,
+        action="rule.created",
+        entity_type="rule",
+        entity_id=rule.id,
+        actor=current_user,
+        after_state=serialize_rule(rule),
+    )
     db.commit()
     db.refresh(rule)
     return rule
@@ -94,11 +117,13 @@ def update_accounting_rule(
     rule_id: int,
     payload: AccountingRuleUpdate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("accountant", "admin")),
 ):
     rule = db.get(AccountingRule, rule_id)
     if rule is None:
         raise HTTPException(status_code=404, detail="Accounting rule not found.")
 
+    before = serialize_rule(rule)
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and updates["name"] is not None:
         rule.name = updates["name"].strip()
@@ -124,16 +149,39 @@ def update_accounting_rule(
     if "is_active" in updates and updates["is_active"] is not None:
         rule.is_active = updates["is_active"]
 
+    db.flush()
+    record_audit(
+        db,
+        action="rule.updated",
+        entity_type="rule",
+        entity_id=rule.id,
+        actor=current_user,
+        before_state=before,
+        after_state=serialize_rule(rule),
+    )
     db.commit()
     db.refresh(rule)
     return rule
 
 
 @router.delete("/api/v1/accounting-rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_accounting_rule(rule_id: int, db: Session = Depends(get_db)):
+def delete_accounting_rule(
+    rule_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("accountant", "admin")),
+):
     rule = db.get(AccountingRule, rule_id)
     if rule is None:
         raise HTTPException(status_code=404, detail="Accounting rule not found.")
+    before = serialize_rule(rule)
     db.delete(rule)
+    record_audit(
+        db,
+        action="rule.deleted",
+        entity_type="rule",
+        entity_id=rule_id,
+        actor=current_user,
+        before_state=before,
+    )
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

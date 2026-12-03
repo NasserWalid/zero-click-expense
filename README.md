@@ -9,27 +9,30 @@
 
 ```mermaid
 flowchart LR
-  UI["Next.js 16 SaaS UI\n(/inbox · /expenses · /policies · /rules · /integrations)"] -->|"REST JSON, Batch & SMS"| API["FastAPI Modular API\n(expenses · rules · policies · ingest · integrations · receipts)"]
+  UI["Next.js 16 SaaS UI\n(/login · /inbox · /expenses · /policies · /rules · /exports · /audit · /integrations)"] -->|"JWT RBAC & Multipart"| API["FastAPI Modular API\n(auth · expenses · policies · rules · exports · audit · ingest)"]
   EXT["Zero-Click Channels\n(n8n · Zapier · Wave/OM SMS)"] -->|"X-API-Key Webhook / Text"| API
   API -->|"Persist & SHA-256"| STORE["ReceiptStorage\n(LocalReceiptStorage / S3-ready)"]
   API -->|"Extract Receipt / Text"| AI["AI & Text Parser\n(Anthropic · OpenAI · Regex · Demo)"]
-  API -->|"Impute & Policy Guard"| ACCT["Accounting & Policy Engine\n(SYSCOHADA/PCG · Anti-Duplicate · 409 Override)"]
-  API -->|"SQLAlchemy 2 ORM"| DB["SQLite (WAL Mode)\nExpense · LineItem · Rule · SpendPolicy · ApiKey"]
+  API -->|"Impute, Guard & Log"| GOV["Governance & Exports\n(SYSCOHADA/PCG · Anti-Duplicate · AuditLog · Odoo/FEC/XLSX/PDF)"]
+  API -->|"SQLAlchemy 2 + Alembic"| DB["SQLite WAL or PostgreSQL 16\n9 Tables"]
 ```
 
 ## Core Capabilities
 
-- **Split-Screen Review Inbox (`/inbox`)**: Inspect stored receipt images (Zoom +/-, Reset, Rotate) or PDFs side-by-side (clean PDF preview card on mobile), batch-upload up to 20 receipts at once, resolve **Duplicates & Policy Checks** (with inline override reason for blocking flags), verify HT/VAT/TTC math, edit line items, and triage with keyboard shortcuts (`A` approve/override, `R` reject, `J`/`K` next/previous).
-- **Zero-Click Ingestion Channels (`/integrations`)**:
-  - **Batch Dropzone** (`POST /api/v1/expenses/batch-extract`) processing up to 20 files with per-file isolation (`created`, `duplicate_flagged`, `rejected`).
-  - **SMS & Mobile Money Parser** (`POST /api/v1/ingest/text`) with deterministic regex parsing (Wave XOF, Orange Money XOF, card/bank SMS in EUR/USD/XOF) and live AI fallback.
-  - **Authenticated Webhook** (`POST /api/v1/ingest/webhook`) protected by hashed `X-API-Key` credentials (or `INGESTION_API_KEY`) accepting email/n8n/Zapier JSON payloads with optional base64 attachments.
-- **Anti-Duplicate & Spend Policy Engine (`/policies`)**:
-  - Exact duplicate detection via `file_sha256` (`blocking`) and fuzzy duplicate detection by normalized merchant, ±1%/±0.50 amount tolerance, and ±48h date window (`warning`).
-  - Configurable `SpendPolicy` rules (category caps, mandatory receipt thresholds, weekend spend alerts) enforcing HTTP `409 Conflict` on blocked approvals unless an explicit `override_policy_blocks=true` and `override_reason` are recorded.
-- **Persistent Receipt Storage (`services/storage.py`)**: Files are hashed (SHA-256), stored under sanitized `<uuid>.<ext>` keys inside `STORAGE_DIR`, and served safely via `GET /api/v1/receipts/{storage_key}` with path traversal protection.
-- **SYSCOHADA & PCG Accounting Engine (`services/accounting.py`)**: Built-in charts of accounts for `SYSCOHADA` and `PCG`, custom priority-ordered merchant rules (`/rules`), and automatic `tax_mismatch_flag` detection (`|HT + VAT - TTC| > 0.02`).
-- **Multi-Currency Expense Ledger (`/expenses`)**: Filter by status, category, standard (`SYSCOHADA`/`PCG`), or search query with dynamic HT, VAT, and TTC totals across `XOF`, `EUR`, and `USD`.
+- **JWT Authentication & Role-Based Access Control (`/login`)**: Salted PBKDF2-SHA256 password hashing + `PyJWT` HS256 tokens across 4 roles (`employee`, `manager`, `accountant`, `admin`). Demo quick-sign-in shortcuts are surfaced automatically in demo mode:
+  - `admin@zeroclick.local` / `Admin123!` (`admin`) — full access including API keys and user listing
+  - `accountant@zeroclick.local` / `Accountant123!` (`accountant`) — rules, policies, overrides, ERP exports, audit trail
+  - `employee@zeroclick.local` / `Employee123!` (`employee`) — own drafts, receipt upload, SMS ingest
+- **Immutable Audit Trail (`/audit`)**: Append-only `AuditLog` capturing every expense mutation, policy override, rule/policy update, export generation, and sign-in with structured field-by-field `old → new` diffs (no update or delete endpoints).
+- **Accounting & ERP Exports (`/exports`)**:
+  - **Odoo Balanced CSV (`odoo_csv`)**: double-entry balanced (`Debit == Credit`) journal import with charge accounts (`6xxxxx`), recoverable VAT (`445200` SYSCOHADA / `445660` PCG), counterparty (`401100` / `521000` / `512000`), and analytic distribution.
+  - **FEC Accounting File (`fec`)**: statutory 18-column tab-separated file with balanced `EcritureNum` entries.
+  - **Analytical Excel (`.xlsx`)**: 3 styled sheets (`Summary by Category`, `Expense Ledger`, `Flags & Anomalies`).
+  - **Consolidated Expense Report (`.pdf`)**: multi-currency HT/VAT/TTC summary, itemized expenses, and sign-off signature block.
+- **Split-Screen Review Inbox (`/inbox`)**: Inspect stored receipt images (Zoom +/-, Reset, Rotate, width-fitted at 100%) or PDFs side-by-side (clean PDF preview card on mobile), batch-upload up to 20 receipts at once, resolve **Duplicates & Policy Checks** with inline override reason, verify HT/VAT/TTC math, edit line items, and triage with keyboard shortcuts (`A`, `R`, `J`, `K`).
+- **Zero-Click Ingestion Channels (`/integrations`)**: Batch dropzone (`POST /api/v1/expenses/batch-extract`), SMS & Mobile Money parser (`Wave XOF`, `Orange Money XOF`, bank SMS in `EUR`/`USD`/`XOF`), and `X-API-Key`-authenticated webhooks (`POST /api/v1/ingest/webhook`).
+- **Anti-Duplicate & Spend Policy Engine (`/policies`)**: Exact SHA-256 (`blocking`) & fuzzy (`warning`) duplicate detection, category caps, mandatory receipt thresholds, weekend alerts, and HTTP `409 Conflict` enforcement until overridden.
+- **Alembic & PostgreSQL Production Override**: Zero-friction SQLite WAL out of the box via `docker compose up --build`, or production PostgreSQL 16 + Alembic migrations via `docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build`.
 
 ## Tech Stack
 
@@ -129,7 +132,13 @@ npm run dev
 | `POST` | `/api/v1/expenses/batch-extract` | Batch-upload up to 20 receipts with per-file duplicate & policy evaluation |
 | `POST` | `/api/v1/ingest/text` | Parse Wave, Orange Money, bank SMS, or email text into a persisted expense |
 | `POST` | `/api/v1/ingest/webhook` | `X-API-Key`-authenticated webhook for n8n/Zapier/email forwarders (text or base64 attachment) |
-| `GET/POST/DELETE` | `/api/v1/integrations/keys` | Generate (plaintext shown once), list, and revoke webhook `X-API-Key` credentials |
+| `GET/POST/DELETE` | `/api/v1/integrations/keys` | Generate (plaintext shown once), list, and revoke webhook `X-API-Key` credentials (`admin`) |
+| `POST` | `/api/v1/auth/login` | Exchange email/password for a signed JWT `access_token` |
+| `GET` | `/api/v1/auth/me` | Return authenticated user profile and role |
+| `GET` | `/api/v1/auth/users` | List workspace users (`admin`) |
+| `POST` | `/api/v1/exports/generate` | Download `odoo_csv`, `fec`, `excel`, or `pdf` export (`accountant`/`admin`) |
+| `GET` | `/api/v1/exports/history` | List generated export batches (`accountant`/`admin`) |
+| `GET` | `/api/v1/audit-logs` | Read-only filterable immutable audit trail (`accountant`/`admin`) |
 
 ## Testing & Verification
 

@@ -27,6 +27,14 @@ class User(Base):
     id = mapped_column(Integer, primary_key=True, index=True)
     email = mapped_column(String, unique=True, nullable=False, index=True)
     full_name = mapped_column(String, nullable=False)
+    password_hash = mapped_column(String, nullable=True)
+    role = mapped_column(String(32), nullable=False, default="employee", index=True)
+    is_active = mapped_column(Boolean, nullable=False, default=True)
+    created_at = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
 
     expenses = relationship("Expense", back_populates="user")
 
@@ -162,6 +170,55 @@ class IngestionApiKey(Base):
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class AuditLog(Base):
+    """Append-only immutable audit trail for every mutation, export, and sign-in."""
+
+    __tablename__ = "audit_logs"
+
+    id = mapped_column(Integer, primary_key=True, index=True)
+    actor_id = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    actor_email = mapped_column(String, nullable=True, index=True)
+    actor_role = mapped_column(String(32), nullable=True)
+    action = mapped_column(String(64), nullable=False, index=True)
+    entity_type = mapped_column(String(32), nullable=False, index=True)
+    entity_id = mapped_column(String(64), nullable=True, index=True)
+    before_state = mapped_column(JSON, nullable=True)
+    after_state = mapped_column(JSON, nullable=True)
+    diff = mapped_column(JSON, nullable=True)
+    metadata_json = mapped_column(JSON, nullable=True)
+    created_at = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        index=True,
+    )
+
+
+class ExportBatch(Base):
+    __tablename__ = "export_batches"
+
+    id = mapped_column(Integer, primary_key=True, index=True)
+    format = mapped_column(String(32), nullable=False, index=True)
+    accounting_standard = mapped_column(String(16), nullable=True)
+    status_filter = mapped_column(String(32), nullable=True)
+    row_count = mapped_column(Integer, nullable=False, default=0)
+    total_ttc = mapped_column(Numeric(14, 2, asdecimal=False), nullable=False, default=0.0)
+    currency_summary = mapped_column(JSON, nullable=False, default=dict)
+    filename = mapped_column(String, nullable=False)
+    generated_by_email = mapped_column(String, nullable=True)
+    created_at = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        index=True,
     )
 
 

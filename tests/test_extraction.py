@@ -8,6 +8,7 @@ from sqlalchemy.pool import StaticPool
 from core.database import Base, configure_sqlite, get_db, seed_default_records
 from main import app
 from services.ai_extractor import DEMO_NOTICE, MAX_UPLOAD_SIZE_BYTES
+from tests.conftest import authenticate_as_admin
 
 
 @pytest.fixture()
@@ -35,7 +36,9 @@ def client(tmp_path, monkeypatch):
             session.close()
 
     app.dependency_overrides[get_db] = override_get_db
-    yield TestClient(app)
+    test_client = TestClient(app)
+    authenticate_as_admin(test_client)
+    yield test_client
     app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=engine)
     engine.dispose()

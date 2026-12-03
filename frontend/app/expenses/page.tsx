@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AppShell } from "@/components/AppShell";
 import {
   CATEGORY_OPTIONS,
+  PolicyBlockError,
   categoryLabel,
   deleteExpense,
   fetchExpenses,
@@ -19,6 +20,7 @@ export default function ExpensesLedgerPage() {
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [blockedAlert, setBlockedAlert] = useState<{ id: number; message: string } | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
 
   const [search, setSearch] = useState("");
@@ -72,11 +74,17 @@ export default function ExpensesLedgerPage() {
 
   const handleQuickStatus = async (id: number, nextStatus: ExpenseStatus) => {
     setBusyId(id);
+    setError(null);
+    setBlockedAlert(null);
     try {
       const updated = await updateExpense(id, { status: nextStatus });
       setExpenses((prev) => prev.map((e) => (e.id === id ? updated : e)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update status.");
+      if (err instanceof PolicyBlockError) {
+        setBlockedAlert({ id, message: err.message });
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to update status.");
+      }
     } finally {
       setBusyId(null);
     }
@@ -239,6 +247,25 @@ export default function ExpensesLedgerPage() {
             <option value="PCG">PCG</option>
           </select>
         </div>
+
+        {blockedAlert && (
+          <div
+            role="alert"
+            data-testid="ledger-policy-block-alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+          >
+            <span>
+              <strong className="font-semibold">Expense #{blockedAlert.id} blocked (HTTP 409):</strong>{" "}
+              {blockedAlert.message}
+            </span>
+            <Link
+              href={`/inbox?id=${blockedAlert.id}`}
+              className="shrink-0 rounded bg-rose-700 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-800"
+            >
+              Review &amp; Override in Inbox
+            </Link>
+          </div>
+        )}
 
         {error && (
           <div
