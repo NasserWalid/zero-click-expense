@@ -1,22 +1,24 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, Numeric, String
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+)
 from sqlalchemy.orm import mapped_column, relationship
 
 from core.database import Base
-
-CATEGORY_ACCOUNT_CODES: dict[str, str] = {
-    "fuel": "6061",
-    "toll": "6251",
-    "maintenance": "6155",
-    "lodging": "6256",
-    "meal": "6257",
-}
-DEFAULT_ACCOUNT_CODE = "6288"
+from services.accounting import resolve_imputation
 
 
-def resolve_account_code(category: str) -> str:
-    return CATEGORY_ACCOUNT_CODES.get(category.strip().lower(), DEFAULT_ACCOUNT_CODE)
+def resolve_account_code(category: str, standard: str = "SYSCOHADA") -> str:
+    return resolve_imputation(merchant="", category=category, standard=standard).account_code
 
 
 class User(Base):
@@ -45,14 +47,36 @@ class Expense(Base):
     id = mapped_column(Integer, primary_key=True, index=True)
     user_id = mapped_column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     vehicle_id = mapped_column(Integer, ForeignKey("vehicles.id"), nullable=True, index=True)
-    merchant = mapped_column(String, nullable=False, default="Unknown Merchant")
+
+    merchant = mapped_column(String, nullable=False, default="Unknown Merchant", index=True)
+    invoice_number = mapped_column(String, nullable=True, index=True)
+    invoice_date = mapped_column(String(10), nullable=True, index=True)
+
     amount = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False)
-    currency = mapped_column(String(3), nullable=False, default="EUR")
-    category = mapped_column(String, nullable=False)
-    account_code = mapped_column(String, nullable=False, default=DEFAULT_ACCOUNT_CODE)
+    amount_ht = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False, default=0.0)
+    tax_rate = mapped_column(Numeric(5, 2, asdecimal=False), nullable=False, default=0.0)
+    tax_amount = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False, default=0.0)
+    amount_ttc = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False)
+    currency = mapped_column(String(3), nullable=False, default="XOF")
+
+    category = mapped_column(String, nullable=False, index=True)
+    account_code = mapped_column(String, nullable=False, default="658000")
+    account_label = mapped_column(String, nullable=False, default="Miscellaneous Operating Expenses")
+    payment_method = mapped_column(String, nullable=False, default="card")
+    accounting_standard = mapped_column(String(16), nullable=False, default="SYSCOHADA", index=True)
+    cost_center = mapped_column(String, nullable=True)
+    notes = mapped_column(Text, nullable=True)
+
     confidence_score = mapped_column(Float, nullable=True)
+    field_confidences = mapped_column(JSON, nullable=False, default=dict)
+    tax_mismatch_flag = mapped_column(Boolean, nullable=False, default=False)
+
     receipt_url = mapped_column(String, nullable=True)
+    receipt_storage_key = mapped_column(String, nullable=True)
+    receipt_mime_type = mapped_column(String, nullable=True)
     file_name = mapped_column(String, nullable=True)
+    file_sha256 = mapped_column(String(64), nullable=True, index=True)
+
     status = mapped_column(String, nullable=False, default="pending", index=True)
     extraction_mode = mapped_column(String, nullable=False, default="demo")
     created_at = mapped_column(
@@ -64,3 +88,45 @@ class Expense(Base):
 
     user = relationship("User", back_populates="expenses")
     vehicle = relationship("Vehicle", back_populates="expenses")
+    line_items = relationship(
+        "ExpenseLineItem",
+        back_populates="expense",
+        cascade="all, delete-orphan",
+        order_by="ExpenseLineItem.id",
+    )
+
+
+class ExpenseLineItem(Base):
+    __tablename__ = "expense_line_items"
+
+    id = mapped_column(Integer, primary_key=True, index=True)
+    expense_id = mapped_column(
+        Integer,
+        ForeignKey("expenses.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    description = mapped_column(String, nullable=False)
+    quantity = mapped_column(Numeric(10, 2, asdecimal=False), nullable=False, default=1.0)
+    unit_price = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False, default=0.0)
+    tax_rate = mapped_column(Numeric(5, 2, asdecimal=False), nullable=False, default=0.0)
+    line_total = mapped_column(Numeric(12, 2, asdecimal=False), nullable=False, default=0.0)
+    account_code = mapped_column(String, nullable=True)
+
+    expense = relationship("Expense", back_populates="line_items")
+
+
+class AccountingRule(Base):
+    __tablename__ = "accounting_rules"
+
+    id = mapped_column(Integer, primary_key=True, index=True)
+    name = mapped_column(String, nullable=False)
+    accounting_standard = mapped_column(String(16), nullable=False, default="SYSCOHADA", index=True)
+    merchant_pattern = mapped_column(String, nullable=True)
+    category = mapped_column(String, nullable=True)
+    account_code = mapped_column(String, nullable=False)
+    account_label = mapped_column(String, nullable=False)
+    default_tax_rate = mapped_column(Numeric(5, 2, asdecimal=False), nullable=False, default=18.0)
+    cost_center = mapped_column(String, nullable=True)
+    priority = mapped_column(Integer, nullable=False, default=50)
+    is_active = mapped_column(Boolean, nullable=False, default=True, index=True)

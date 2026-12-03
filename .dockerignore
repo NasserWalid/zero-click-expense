@@ -10,3 +10,4 @@ __pycache__
 *.db*
 .env*
 data/
+audit_reports/
