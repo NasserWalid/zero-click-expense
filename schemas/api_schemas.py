@@ -486,3 +486,80 @@ class ExportBatchRead(BaseModel):
     filename: str
     generated_by_email: Optional[str] = None
     created_at: datetime
+
+
+class CurrencyTotals(BaseModel):
+    currency: str
+    approved_ttc: float
+    approved_vat: float
+    approved_count: int
+    pending_ttc: float
+    pending_count: int
+    blocked_ttc: float
+    total_ht: float
+    total_vat: float
+    expense_count: int
+
+
+class StatusCounts(BaseModel):
+    pending: int
+    approved: int
+    rejected: int
+    blocked_count: int
+    duplicate_count: int
+    tax_mismatch_count: int
+
+
+class AutomationMetrics(BaseModel):
+    total_reviewed: int
+    straight_through_count: int
+    straight_through_rate_pct: float
+    avg_confidence_pct: float
+
+
+class CategorySpendItem(BaseModel):
+    category: str
+    currency: str
+    total_ttc: float
+    count: int
+    policy_cap: Optional[float] = None
+    cap_utilization_pct: Optional[float] = None
+
+
+class SourceChannelItem(BaseModel):
+    channel: str
+    count: int
+    total_ttc: float
+
+
+class MonthlyTrendItem(BaseModel):
+    month: str
+    currency: str
+    total_ttc: float
+    count: int
+
+
+class PriorityAnomalyItem(BaseModel):
+    id: int
+    merchant: str
+    amount_ttc: float
+    currency: str
+    category: str
+    invoice_date: Optional[str] = None
+    confidence_score: Optional[float] = None
+    tax_mismatch_flag: bool = False
+    duplicate_of_id: Optional[int] = None
+    blocking_count: int = 0
+    warning_count: int = 0
+    reasons: List[str] = Field(default_factory=list)
+
+
+class AnalyticsSummaryResponse(BaseModel):
+    scope: Literal["global", "personal"]
+    totals_by_currency: List[CurrencyTotals]
+    status_counts: StatusCounts
+    automation_metrics: AutomationMetrics
+    spend_by_category: List[CategorySpendItem]
+    by_source_channel: List[SourceChannelItem]
+    monthly_trend: List[MonthlyTrendItem]
+    priority_anomalies: List[PriorityAnomalyItem]
